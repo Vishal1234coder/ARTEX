@@ -536,8 +536,9 @@ non-finite values elsewhere in config parsing, synchronous-only dispatch
 - [x] `jarvis-cloud verify-backup [latest|ARCHIVE]`: manifest + SHA256 +
   member secret scan, exit 0 iff ok (shared `_backup_member_secrets`).
 - [x] Hourly soak: `jobs/soak.py` (checkpoint+artifact marker) driven by
-  `phone/jarvis-soak.sh` (self-throttled hourly, flock singleton); intended
-  for the 5m guard automation tick (automation wiring is lead/owner-side).
+  `phone/jarvis-soak.sh` (self-throttled hourly, flock singleton); wired
+  2026-12-13 as automation `jarvis-soak-hourly`
+  (aut_26de8edcb001M6IDiRJUr7v8Ph, every 1h, shell action).
 - [x] phone-doctor relay drift check (deployed vs repo sha256, WARN-only).
 - [x] Global: shared-context §9 + unified `jarvis-cloud` skill synced to all
   agents (see ~/.config/antigem/AGENT_TOOLS_CONTEXT.md). Plus live-soak
@@ -551,6 +552,13 @@ non-finite values elsewhere in config parsing, synchronous-only dispatch
   via dispatch --detach + wait completed rc0 with checkpoint+artifact
   harvested and fetched to phone -> backup post-r8-20261213 (LATEST,
   verify-backup ok). doctor ok / healthz ready=true throughout.
+- [x] Post-deploy permanence (2026-12-13, user-directed): hourly soak
+  automation created (above); local commits pushed to fork
+  Vishal1234coder/ARTEX branch `jarvis-r8` (= ca9ba2af; origin BaaRai/ARTEX
+  push still 403 — viewerPermission pull-only, histories diverged at
+  18a44b59, so fork branch not force-push). Still user-gated: external
+  dead-man ping URL (needs a healthchecks-style service account; vault env
+  verified unset) and Colab paid balance (needs purchase authorization).
 
 ### A6 contract (jarvis-ctl ONLY)
 1. Pure `select_prunable_jobs(jobs, now_epoch, max_age_sec) -> list`: terminal statuses

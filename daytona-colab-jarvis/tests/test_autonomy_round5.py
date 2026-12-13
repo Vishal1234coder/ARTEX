@@ -1,6 +1,6 @@
 """Offline Round-5 (EGM round-3 fix wave) tests: jarvis-ctl doctor + jarvis-cloud briefing.
 
-Contract: A5 (jarvis-ctl CTL_VERSION 2.2.0, doctor suggestions keyed to
+Contract: A5 (jarvis-ctl CTL_VERSION 2.3.0, doctor suggestions keyed to
 never_auto_stop_daytona / dead-man ping) and B5 (jarvis-cloud
 summarize_briefing + cmd_briefing). Fully offline: the only
 JARVIS_DEADMAN_PING_URL set is a loopback bogus URL and doctor must not ping

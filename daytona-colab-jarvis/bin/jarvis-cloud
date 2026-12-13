@@ -7,6 +7,7 @@ and never reads, prints, or copies real secrets.
 import argparse
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -1432,7 +1433,10 @@ def cmd_version(args):
 
 
 def probe_artex(base_url=None, timeout=5):
-    base = (base_url or os.environ.get("ARTEX_BASE_URL") or "http://127.0.0.1:8787").rstrip("/")
+    try:
+        base = str(base_url or os.environ.get("ARTEX_BASE_URL") or "http://127.0.0.1:8787").rstrip("/")
+    except Exception:
+        base = "http://127.0.0.1:8787"
     url = base + "/api/ready"
     try:
         resp = urllib.request.urlopen(url, timeout=timeout)
@@ -1459,7 +1463,11 @@ def probe_artex(base_url=None, timeout=5):
                         resp.close()
                     except Exception:
                         pass
-        return {"url": url, "reachable": True, "http_status": int(status), "error": None}
+        try:
+            http_status = int(status)
+        except Exception:
+            http_status = None
+        return {"url": url, "reachable": True, "http_status": http_status, "error": None}
     except urllib.error.HTTPError as e:
         try:
             http_status = int(e.code)
@@ -1633,6 +1641,8 @@ def check_quota_guard():
     try:
         min_balance = float(str(raw).strip())
     except Exception:
+        return "invalid JARVIS_MIN_BALANCE_CU value: %r" % (raw,)
+    if not math.isfinite(min_balance):
         return "invalid JARVIS_MIN_BALANCE_CU value: %r" % (raw,)
     try:
         info = local_colab_usage_and_sessions()

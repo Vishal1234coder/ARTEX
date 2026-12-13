@@ -1901,13 +1901,16 @@ def select_prunable_jobs(jobs, now_epoch, max_age_sec):
             continue
         if not _safe_job_id(job.get("job_id")):
             continue
-        raw_epoch = job.get("finished_epoch") or job.get("updated_epoch")
-        if raw_epoch is not None:
+        epoch = None
+        for raw_epoch in (job.get("finished_epoch"), job.get("updated_epoch")):
+            if not raw_epoch:
+                continue
             try:
                 epoch = int(raw_epoch)
+                break
             except Exception:
                 continue
-        else:
+        if epoch is None:
             epoch = parse_iso_epoch(job.get("finished_at") or job.get("updated_at"))
         if epoch is None:
             continue

@@ -160,6 +160,16 @@ class TestQuotaGuardHelpersRound7(_CloudRound7TestCase):
         self.assertIsNotNone(refusal)
         self.assertIn("invalid JARVIS_MIN_BALANCE_CU", refusal)
 
+    def test_guard_nonfinite_env_refuses_config(self):
+        # float() parses nan/inf successfully; the guard must still treat
+        # non-finite minima as a config error, never as inert/pass-through.
+        for raw in ("nan", "NaN", "inf", "-inf", "Infinity"):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(os.environ, {"JARVIS_MIN_BALANCE_CU": raw}):
+                    refusal = self.cloud.check_quota_guard()
+                self.assertIsNotNone(refusal, "env %r must refuse" % (raw,))
+                self.assertIn("invalid JARVIS_MIN_BALANCE_CU", refusal)
+
 
 class TestCmdDispatchQuotaGateRound7(_CloudRound7TestCase):
     def _script_args(self):

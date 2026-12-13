@@ -283,6 +283,20 @@ class TestSelectPrunableRound6(_CtlRound6TestCase):
                          ["job-fin-at", "job-upd-at", "job-upd-epoch"],
                          "epoch fallbacks must resolve, oldest first: %r" % (result,))
 
+    def test_select_invalid_finished_epoch_falls_back(self):
+        # An unparseable finished_epoch must not discard the job: fall back
+        # to updated_epoch, then to ISO timestamps.
+        by_updated = self._job("job-badfin-upd", finished_epoch="garbage",
+                               updated_epoch=NOW_FIXED - 40 * DAY)
+        by_iso = self._job("job-badfin-iso", finished_epoch="garbage",
+                           updated_at=_iso(NOW_FIXED - 45 * DAY))
+        result = self._select([by_updated, by_iso])
+        self.assertEqual([j.get("job_id") for j in result],
+                         ["job-badfin-iso", "job-badfin-upd"],
+                         "invalid finished_epoch must fall back: %r" % (result,))
+        self.assertEqual([j.get("age_sec") for j in result],
+                         [45 * DAY, 40 * DAY])
+
 
 # ---------------- 2. prune_jobs (in-process) ----------------
 
@@ -580,6 +594,18 @@ class TestProbeArtexRound6(_CloudRound6TestCase):
         self.assertIsNone(result.get("http_status"), "result=%r" % (result,))
         self.assertIn("down", str(result.get("error")),
                       "error must carry the URLError reason: %r" % (result,))
+
+    def test_probe_artex_non_str_base_never_raises(self):
+        self.require_cloud("probe_artex")
+
+        def fake_urlopen(url_or_req, timeout=None, **kwargs):
+            raise urllib.error.URLError("down")
+
+        with self._patched_urlopen(fake_urlopen):
+            result = self.cloud.probe_artex(base_url=12345)
+        self.assertIs(result.get("reachable"), False, "result=%r" % (result,))
+        self.assertEqual(result.get("url"), "12345/api/ready",
+                         "non-str base must be coerced, not raise: %r" % (result,))
 
     def test_probe_artex_explicit_base_trailing_slash(self):
         self.require_cloud("probe_artex")

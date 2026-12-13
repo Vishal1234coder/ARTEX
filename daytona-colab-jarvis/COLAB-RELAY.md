@@ -92,9 +92,10 @@ Inside proot, glibc DNS returns only A records for `*.daytonaproxy01.eu`, but th
 phone is IPv6-only/NAT64 with no IPv4 route: agent connects failed with
 `OSError Errno 101 Network is unreachable` (agent died 2026-12-13T00:08Z after
 hours of failures). `phone_relay.py` now installs a `getaddrinfo` shim at startup:
-when no `AF_INET6` result exists, it synthesizes well-known-NAT64
+when a caller asks with `AF_UNSPEC` (as `websocket` / `socket.create_connection` do)
+and no `AF_INET6` result exists, it synthesizes well-known-NAT64
 (`64:ff9b::/96`) addresses from the A records and tries them first (originals kept
-as fallback). Verified: agent `connected to ws` 2026-12-13T04:27:01Z,
+as fallback). Explicit `AF_INET`/`AF_INET6` callers are left unchanged. Verified: agent `connected to ws` 2026-12-13T04:27:01Z,
 Daytona `colab-safe sessions` rc=0, doctor back to `ok`. Deployed agent:
 `~/colab-relay/phone_relay.py`; versioned copy: `relay/phone_relay.py` in this repo —
 copy it back if the agent is ever reinstalled from scratch.
@@ -106,7 +107,11 @@ copy it back if the agent is ever reinstalled from scratch.
   `phone_relay.py` if down and refreshes the preview URL at age ≥20 h
   (URLs live max 24 h; agent picks up new URL on next reconnect, existing
   WS survives expiry). Manual `start_phone_relay.sh` / `refresh_preview.sh`
-  still work. If the phone is off, Daytona Colab calls fail fast with 502.
+  still work. `ensure-watchdog.sh` (versioned: `relay/ensure-watchdog.sh`), run
+  every 30 min by the `jarvis-relay-watchdog-guard` automation, starts
+  `watchdog.sh` itself if its pid is dead/missing — the watchdog supervises the
+  agent, the ensure script supervises the watchdog. If the phone is off,
+  Daytona Colab calls fail fast with 502.
 - Failed `exec` makes the CLI prune the local session entry; recover with
   `~/.colab-relay/register_tunnel_session.py <name>` (reads tunnel assignments via relay).
 - `colab-safe` was once overwritten back to the pre-relay version by a parallel

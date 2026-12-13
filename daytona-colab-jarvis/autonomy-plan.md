@@ -504,9 +504,14 @@ for lessons unchanged; prune is operator-invoked, dry-run by default.
 - [x] phone-doctor automation failure fixed: shizuku_server died (no shell
   starter exists); doctor now WARNs on missing Shizuku when root passes
   (root supersedes Shizuku here), FAIL only if neither works. Verified rc=0.
-- [~] EGM round-3 spot verification: launched as reviewer-team task
-  01a26dbb-6a77-7d12-a2e9-a391cf898051 (codex) 2026-12-13; result pending
-  in app — checkbox closes only when its report lands.
+- [x] EGM round-3 spot verification: DONE 2026-12-13 (independent reviewer;
+  all 7 claims supported; 4 minor defects D1-D4 found and fixed in commit
+  d315028: quota non-finite env refusal, probe_artex never-raises, prune
+  epoch fallback, doc drift). Deployed same day: backup
+  pre-egm-r3fix-20261213 -> restore -> watchdog restart (pid 11037) ->
+  doctor ok / healthz ready=true / briefing rc0 / prune dry-run rc0 /
+  quota guards verified live (nan invalid rc1, balance 0.0<5 rc1) ->
+  backup post-egm-r3fix-20261213 (LATEST). Tests 165/165.
 - [ ] Still user-owned: dead-man ping URL (Agent Vault); Colab paid balance
   decision; ARTEX restart (blocked: no built binary, no webui dist, no PG
   binaries in PATH — full build+PG setup required; was killed at user

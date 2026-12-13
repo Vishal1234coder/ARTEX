@@ -72,3 +72,13 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+
+# Jarvis control-plane local runtime state (daytona-colab-jarvis/backups/ is
+# already covered by backups/ above; state/ holds cache + verification logs)
+daytona-colab-jarvis/state/
+
+# local ARTEX setup artifacts (Postgres password file + local pgdata from
+# first-run local setup; never commit)
+/.local-pgpass
+/pgdata-local/
+local-setup.log

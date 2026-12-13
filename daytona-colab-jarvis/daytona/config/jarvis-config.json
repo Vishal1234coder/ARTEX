@@ -1,0 +1,27 @@
+{
+  "daytona_sandbox_name": "jarvis-host",
+  "daytona_snapshot": "daytona-small",
+  "colab_session_name": "jarvis-colab",
+  "colab_idle_stop_sec": 300,
+  "watchdog_interval_sec": 60,
+  "max_dispatch_retries": 3,
+  "retry_backoff_sec": [2, 5, 10],
+  "recovery_budget_per_hour": 5,
+  "fallback_chain": {
+    "a100": ["a100", "l4", "t4", "cpu"],
+    "l4": ["l4", "t4", "cpu"],
+    "t4": ["t4", "cpu"],
+    "gpu": ["t4", "cpu"],
+    "high-mem": ["high-mem", "cpu"],
+    "cpu": ["cpu"]
+  },
+  "never_auto_stop_daytona": true,
+  "alert_webhook_env": "JARVIS_ALERT_WEBHOOK_URL",
+  "heartbeat_stale_sec": 180,
+  "stuck_job_sec": 3600,
+  "deadman_ping_env": "JARVIS_DEADMAN_PING_URL",
+  "min_disk_free_gb": 0.25,
+  "job_exec_timeout_sec": 1800,
+  "max_artifacts_per_job": 20,
+  "max_artifact_total_mb": 200
+}

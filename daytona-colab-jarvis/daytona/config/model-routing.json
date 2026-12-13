@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "verified_date": "2026-12-09",
+  "policy": "Free models only. A model is listed under verified ONLY after a live call succeeded here (subagent or opencode run) and its output was machine-checked. Broken/unverified routes are listed separately and must NOT be used until retested.",
+  "verified": {
+    "lead_orchestration": {
+      "model": "opencode/muse-ember-1.1-free",
+      "evidence": "current session model; provider catalog cost 0/0"
+    },
+    "research_fast": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "evidence": "opencode run returned MIMO_OK (exit 0)",
+      "fallback": "opencode/deepseek-v4.1-flash-free"
+    },
+    "draft_script": {
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "evidence": "subagent wrote projects/model-test/flash.txt; json.loads OK, 4 factual lines",
+      "fallback": "opencode/mimo-v2.6-flash-free"
+    },
+    "polish_reasoning": {
+      "model": "opencode/subq-savant-1.4-free",
+      "evidence": "subagent wrote projects/model-test/savant.txt; json.loads OK, 3 concrete rewrites (58s vs 143s)",
+      "fallback": "lead agent (muse-ember-1.1-free)"
+    },
+    "code_snippets": {
+      "model": "opencode/hy4-flash-free",
+      "evidence": "subagent wrote code-test.html; node --check exit 0; no gsap call() present",
+      "fallback": "lead agent (muse-ember-1.1-free)"
+    },
+    "vision_qc": {
+      "model": "opencode/nemotron-3.5-super-vl-free",
+      "evidence": "subagent read contact sheets correctly (hq-demo 6 panels; pipeline-test1 v1 PASS, headlines correct); runner route VERIFIED 2026-12-10: opencode run --archived -f sheet.png with the pipeline QC prompt returned parseable JSON (panels_visible=6, 4 headlines read correctly, issues=[]) exit 0 within 180s - pipeline still treats runner vision as non-blocking advisory, hf-qc is the gate",
+      "fallback": "hf-qc machine checks only (no vision)"
+    },
+    "packaging_text": {
+      "model": "opencode/mimo-v2.6-flash-free",
+      "evidence": "same verified call as research_fast",
+      "fallback": "opencode/deepseek-v4.1-flash-free"
+    },
+    "research_fast_openrouter": {
+      "model": "openrouter/nvidia/nemotron-3.5-lightning:free",
+      "evidence": "opencode run 2026-12-10 returned OR_OK (exit 0, log grep OR_OK=1)",
+      "fallback": "opencode/mimo-v2.6-flash-free"
+    },
+    "research_fast_tokenrouter": {
+      "model": "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free",
+      "evidence": "opencode run 2026-12-10 returned TR_OK (exit 0) via local proxy 127.0.0.1:8788 (node ~/.local/share/tokenrouter, noauth /v1/models 401); proxy was down earlier same day",
+      "fallback": "opencode/mimo-v2.6-flash-free"
+    }
+  },
+  "broken_or_unverified_do_not_use": {
+    "xkiro/*": "opencode run xkiro/qwen/qwen3.7-flash:free -> HTTP 521 retrying, then no result (twice); retested 2026-12-10: 11 attempts HTTP 521 (api.xkiro.com), exit 1; retested again 2026-12-10 (~02:57Z): 11 attempts HTTP 521 exit 1 - still broken provider-side (GET /v1/models 200 but chat completions 521), do not use; retested again 2026-12-10 (~05:03Z, user-authorized): opencode run xkiro/qwen/qwen3.7-flash:free -> 11 attempts HTTP 521 exit 1 - still broken provider-side, do not use",
+    "tokenrouter/* (except deepseek-v4.1-flash-1017-free, verified)": "local proxy 127.0.0.1:8788 was down earlier 2026-12-10, later found running (node ~/.local/share/tokenrouter, noauth /v1/models 401); that one model live-verified TR_OK - test each other tokenrouter model before routing",
+    "openrouter/*:free (except nemotron-3.5-lightning:free, verified)": "listed cost 0 in catalog; each model must be live-tested before routing (one verified 2026-12-10, see verified.research_fast_openrouter)",
+    "opencode/nemotron-3.5-lightning-free, tinsel-alpha-free, iceman-free, flint-40b-free, seaglass/tidepool-alpha-free, big-pickle": "listed cost 0 in catalog but never live-tested here; test before routing"
+  },
+  "stage_tools_no_model_cost": {
+    "voice": "hf-voice (edge-tts, local tool)",
+    "captions_loudness_master": "hf-video (ffmpeg local)",
+    "machine_qc": "hf-qc (ffprobe/ffmpeg local)",
+    "thumbnail_image": "hf-thumb (ffmpeg frame + text local)",
+    "render": "hf-video --cloud (Daytona sandbox) or local hf render; one at a time on phone"
+  }
+}

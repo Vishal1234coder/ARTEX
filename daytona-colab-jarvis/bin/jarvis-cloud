@@ -1,0 +1,2141 @@
+#!/data/data/ai.antigem/files/usr/bin/python3
+"""jarvis-cloud - Unified phone entrypoint for Phone Jarvis -> Daytona -> Colab.
+
+Automatically routes Daytona API/toolbox calls through Agent Vault (`default`)
+and never reads, prints, or copies real secrets.
+"""
+import argparse
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import urllib.parse
+from pathlib import Path
+
+API = "https://app.daytona.io/api"
+SANDBOX_NAME = os.environ.get("JARVIS_DAYTONA_NAME", "jarvis-host")
+SNAPSHOT = os.environ.get("JARVIS_DAYTONA_SNAPSHOT", "daytona-small")
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+STATE_DIR = REPO_DIR / "state"
+BACKUPS_DIR = REPO_DIR / "backups"
+CACHE_PATH = STATE_DIR / "daytona_cache.json"
+
+
+def _vaulted():
+    if os.environ.get("JARVIS_VAULTED") == "1":
+        return True
+    proxies = os.environ.get("HTTPS_PROXY", "") + os.environ.get("https_proxy", "")
+    return "127.0.0.1:14322" in proxies
+
+
+def _vault_alive():
+    try:
+        urllib.request.urlopen("http://127.0.0.1:14321/", timeout=2)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+def ensure_vault():
+    """Re-exec through Agent Vault so no Daytona key is ever read from disk."""
+    if _vaulted():
+        os.environ["JARVIS_VAULTED"] = "1"
+        return
+    av = shutil.which("agent-vault") or str(Path.home() / ".local/bin/agent-vault")
+    if not os.path.exists(av):
+        raise SystemExit("jarvis-cloud: agent-vault CLI not found")
+    if not _vault_alive():
+        srv = str(Path.home() / ".local/bin/agent-vault-server")
+        try:
+            subprocess.run([srv], check=True, timeout=15)
+        except Exception as e:
+            raise SystemExit(f"jarvis-cloud: failed to start agent-vault-server ({srv}): {e}")
+    env = os.environ.copy()
+    env["JARVIS_VAULTED"] = "1"
+    os.execvpe(av, [av, "run", "--vault", os.environ.get("HF_CLOUD_VAULT", "default"), "--",
+                    sys.executable or "python3", os.path.realpath(__file__), *sys.argv[1:]], env)
+
+
+ensure_vault()
+
+
+def api(method, path, body=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method=method, headers={"content-type": "application/json"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:400]
+            if e.code >= 500 and attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise SystemExit(f"Daytona {method} {path} -> {e.code}: {detail}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise SystemExit(f"Daytona {method} {path} network error: {e}")
+
+
+def load_cache():
+    try:
+        return json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_cache(data):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_PATH.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def find_or_create_daytona(create_if_missing=False):
+    """Ensure jarvis-host exists, is started (auto-restarts if stopped), and return (sandbox, proxy, rtt_ms)."""
+    t0 = time.time()
+    cache = load_cache()
+    s = None
+    if cache.get("id") and cache.get("name") == SANDBOX_NAME:
+        try:
+            s = api("GET", f"/sandbox/{cache['id']}", timeout=20)
+        except SystemExit:
+            s = None
+    if not s:
+        for item in api("GET", "/sandbox").get("items", []):
+            if item.get("name") == SANDBOX_NAME:
+                s = item
+                break
+    if not s:
+        if not create_if_missing:
+            raise SystemExit(f"Daytona sandbox {SANDBOX_NAME!r} not found. Run `jarvis-cloud restore` to provision it.")
+        s = api("POST", "/sandbox", {
+            "name": SANDBOX_NAME,
+            "snapshot": SNAPSHOT,
+            "autoStopInterval": 0,
+            "autoArchiveInterval": 0,
+            "autoDeleteInterval": -1,
+        })
+    if s.get("state") != "started":
+        api("POST", f"/sandbox/{s['id']}/start")
+        for _ in range(30):
+            s = api("GET", f"/sandbox/{s['id']}")
+            if s.get("state") == "started":
+                break
+            time.sleep(2)
+        if s.get("state") != "started":
+            raise SystemExit(f"Daytona sandbox {s['id']} did not reach 'started' state (state={s.get('state')!r}) after start request")
+    proxy = s.get("toolboxProxyUrl") or api("GET", f"/sandbox/{s['id']}/toolbox-proxy-url")["url"]
+    save_cache({"id": s["id"], "name": s["name"], "toolboxProxyUrl": proxy, "updated_at": int(time.time())})
+    return s, proxy, round((time.time() - t0) * 1000, 1)
+
+
+def exec_daytona(proxy, sid, cmd, timeout=120, retry=True):
+    t0 = time.time()
+    last_err = None
+    attempts = 2 if retry else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            f"{proxy}/{sid}/process/execute",
+            data=json.dumps({"command": cmd, "timeout": timeout}).encode(),
+            method="POST",
+            headers={"content-type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout + 20) as r:
+                res = json.loads(r.read())
+            break
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last_err = e
+            if attempt == 0 and attempts > 1:
+                time.sleep(2)
+                continue
+            raise
+    res["rtt_ms"] = round((time.time() - t0) * 1000, 1)
+    return res
+
+
+def upload_daytona(proxy, sid, local_path, remote_path):
+    url = f"{proxy}/{sid}/files/upload-v2?path={urllib.parse.quote(str(remote_path), safe='/')}"
+    r = subprocess.run(
+        ["curl", "-s", "-m", "180", "-X", "POST", url, "-F", f"file=@{local_path}", "-o", "/dev/null", "-w", "%{http_code}"],
+        capture_output=True, text=True,
+    )
+    if r.stdout.strip() not in ("200", "201"):
+        raise SystemExit(f"upload failed ({r.stdout.strip()}) -> {remote_path}")
+
+
+def download_daytona(proxy, sid, remote_path, local_path):
+    url = f"{proxy}/{sid}/files/download?path={urllib.parse.quote(str(remote_path), safe='/')}"
+    r = subprocess.run(
+        ["curl", "-s", "-m", "180", url, "-o", str(local_path), "-w", "%{http_code}"],
+        capture_output=True, text=True,
+    )
+    if r.stdout.strip() != "200":
+        raise SystemExit(f"download failed ({r.stdout.strip()}) <- {remote_path}")
+
+
+def local_colab_usage_and_sessions():
+    """Fetch Colab remaining quota & live sessions via phone colab CLI if available."""
+    out = {"usage": None, "sessions": None}
+    if not shutil.which("colab"):
+        return out
+    try:
+        u = subprocess.run(["colab", "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        if u.returncode == 0:
+            out["usage"] = " | ".join(l.strip() for l in u.stdout.splitlines() if l.strip())
+    except Exception:
+        pass
+    try:
+        s = subprocess.run(["colab", "sessions"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        if s.returncode == 0:
+            out["sessions"] = [l.strip() for l in s.stdout.splitlines() if l.strip()]
+    except Exception:
+        pass
+    return out
+
+
+# --- Phone-relay fallback -------------------------------------------------
+# Daytona Tier-1 egress resets the Colab tunnel hosts (colab.research.google.com,
+# *.colab.googleusercontent.com), so Daytona->Colab `colab new`/`exec` fail with
+# Errno 104. The phone's colab CLI can reach Colab, so on direct dispatch
+# failure jarvis-cloud executes the job on the phone and writes state back to
+# Daytona (control plane). Checkpoint helpers below are copied verbatim from
+# daytona/bin/jarvis-ctl (wrap_script_with_checkpoint / extract_checkpoints) so
+# relay jobs share identical checkpoint semantics with direct jobs.
+
+# copied verbatim from jarvis-ctl RUNTIME_FLAGS (keep in sync)
+RELAY_RUNTIME_FLAGS = {
+    "cpu": [],
+    "high-mem": ["--high-mem"],
+    "t4": ["--gpu", "T4"],
+    "l4": ["--gpu", "L4"],
+    "a100": ["--gpu", "A100"],
+    "tpu": ["--tpu", "v5e1"],
+}
+
+# superset of jarvis-ctl _ensure_failure_class egress markers (relay fallback only; keep in sync as superset)
+RELAY_SYMPTOMS = (
+    "errno 104",
+    "connectionreseterror",
+    "connection reset",
+    "reset by peer",
+    "colab_start_failed",
+    "failed to start colab",
+    "colab.research.google.com",
+    "colab.googleusercontent.com",
+    "/tun/m",
+    "tunnel",
+)
+
+
+# copied verbatim from jarvis-ctl now_iso (keep in sync)
+def _relay_now_iso():
+    """Return UTC ISO-8601 timestamp."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _relay_has_egress_symptom(text):
+    low = (text or "").lower()
+    return any(s in low for s in RELAY_SYMPTOMS)
+
+
+# copied verbatim from jarvis-ctl classify_failure (keep in sync)
+def classify_failure(rc, out, err):
+    """Classify a failed job as 'fatal' (no retry/recover) or 'retryable'."""
+    text = f"{_decode_partial(out)}\n{_decode_partial(err)}".lower()
+    fatal_markers = (
+        "syntaxerror",
+        "indentationerror",
+        "modulenotfounderror",
+        "importerror",
+        "nameerror",
+        "typeerror",
+        "attributeerror",
+        "assertionerror",
+        "unauthorized",
+        "authentication failed",
+        "invalid api key",
+    )
+    if any(marker in text for marker in fatal_markers):
+        return "fatal"
+    return "retryable"
+
+
+# copied verbatim from jarvis-ctl select_runtime (workload indicators; keep in sync)
+def _normalize_relay_workload(workload, script_text=""):
+    w = (workload or "auto").lower().strip()
+    if w == "auto":
+        text = (script_text or "").lower()
+        if any(k in text for k in ("# jarvis:gpu", "torch.cuda", "cuda", "nvidia", "diffusers", "whisper", "cupy")):
+            return "t4"
+        if any(k in text for k in ("# jarvis:high-mem", "polars", "dask", "pyarrow", "hyperframes", "ffmpeg")):
+            return "high-mem"
+        return "cpu"
+    if w == "light":
+        return "cpu"
+    if w == "ram":
+        return "high-mem"
+    if w == "gpu":
+        return "t4"
+    return w if w in RELAY_RUNTIME_FLAGS else "cpu"
+
+
+# copied verbatim from jarvis-ctl _split_script_prefix (keep in sync)
+def _leading_docstring_end(lines, start):
+    """Return index after a leading standalone string-literal statement, else None."""
+    if start >= len(lines):
+        return None
+    first = lines[start].lstrip()
+    if first[:1] in ("r", "R") and len(first) > 1 and first[1] in ("\"", "'"):
+        first = first[1:]
+    for quote in ("\"\"\"", "'''"):
+        if first.startswith(quote):
+            joined = "".join(lines[start:])
+            pos = joined.find(quote)
+            if pos < 0:
+                return None
+            close = joined.find(quote, pos + len(quote))
+            if close < 0:
+                return None
+            after = joined[close + len(quote):]
+            after_line = after.splitlines()[0].strip() if after.splitlines() else ""
+            if after_line in ("", ";") or after_line.startswith("#") or after_line.startswith(";"):
+                return start + joined[:close].count("\n") + 1
+            return None
+    for quote in ("\"", "'"):
+        stripped = first.strip()
+        if len(stripped) >= 2 and stripped.startswith(quote) and stripped.endswith(quote):
+            return start + 1
+    return None
+
+
+def _split_script_prefix(text):
+    """Split script into (prefix, body): consume shebang/coding/blank/comment/docstring/__future__ lines."""
+    text = "" if text is None else str(text)
+    lines = text.splitlines(True)
+    idx = 0
+    docstring_consumed = False
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.strip()
+        if idx == 0 and line.startswith("#!"):
+            idx += 1
+            continue
+        if stripped == "":
+            idx += 1
+            continue
+        if stripped.startswith("#"):
+            idx += 1
+            continue
+        if re.match(r"from\s+__future__\s+import\b", stripped):
+            idx += 1
+            continue
+        if not docstring_consumed:
+            doc_end = _leading_docstring_end(lines, idx)
+            if doc_end is not None:
+                idx = doc_end
+                docstring_consumed = True
+                continue
+        break
+    return "".join(lines[:idx]), "".join(lines[idx:])
+
+
+# copied verbatim from jarvis-ctl wrap_script_with_checkpoint (keep in sync)
+def _wrap_script_with_checkpoint(script_text, job_id, prior_ckpt):
+    """Insert checkpoint/artifact helpers after any shebang/coding/future prefix."""
+    if not isinstance(prior_ckpt, dict):
+        prior_ckpt = {}
+    ckpt_json = json.dumps(prior_ckpt)
+    ckpt_filename = "%s.json" % (job_id,)
+    header = (
+        "import json as _j_json, os as _j_os, pathlib as _j_pathlib\n"
+        "JARVIS_JOB_ID = %r\n" % (job_id,)
+        + "_j_base = _j_pathlib.Path('/content/.jarvis_ckpt') if _j_pathlib.Path('/content').is_dir() else _j_pathlib.Path(_j_os.environ.get('JARVIS_CKPT_DIR', '/tmp/.jarvis_ckpt'))\n"
+        + "JARVIS_CKPT_FILE = _j_base / %r\n" % (ckpt_filename,)
+        + "JARVIS_CKPT_FILE.parent.mkdir(parents=True, exist_ok=True)\n"
+        + "_jarvis_initial_ckpt = _j_json.loads(%r)\n" % (ckpt_json,)
+        + "if _jarvis_initial_ckpt:\n"
+        + "    JARVIS_CKPT_FILE.write_text(_j_json.dumps(_jarvis_initial_ckpt))\n"
+        + "def jarvis_load_checkpoint(default=None):\n"
+        + "    if JARVIS_CKPT_FILE.exists():\n"
+        + "        return _j_json.loads(JARVIS_CKPT_FILE.read_text())\n"
+        + "    return dict(_jarvis_initial_ckpt) if _jarvis_initial_ckpt else (default if default is not None else {})\n"
+        + "def jarvis_save_checkpoint(state):\n"
+        + "    JARVIS_CKPT_FILE.write_text(_j_json.dumps(state))\n"
+        + "    print('JARVIS_CKPT_JSON:' + _j_json.dumps(state), flush=True)\n"
+        + "def jarvis_artifact(path, label=None):\n"
+        + "    print('JARVIS_ARTIFACT_JSON:' + _j_json.dumps({'path': str(path), 'label': label}), flush=True)\n"
+        + "# --- user job below ---\n"
+    )
+    prefix, body = _split_script_prefix(script_text)
+    return prefix + header + body
+
+
+# copied verbatim from jarvis-ctl extract_checkpoints (keep in sync)
+def _extract_checkpoints(stdout_text, fallback_ckpt):
+    """Extract latest dict JARVIS_CKPT_JSON payload from job stdout (dict-only)."""
+    latest = dict(fallback_ckpt) if isinstance(fallback_ckpt, dict) else {}
+    clean_lines = []
+    for line in str(stdout_text or "").splitlines():
+        if line.startswith("JARVIS_CKPT_JSON:"):
+            try:
+                parsed = json.loads(line.split("JARVIS_CKPT_JSON:", 1)[1])
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                latest = parsed
+        else:
+            clean_lines.append(line)
+    return latest, "\n".join(clean_lines)
+
+
+# copied verbatim from jarvis-ctl extract_artifacts (keep in sync)
+def extract_artifacts(stdout_text):
+    """Extract JARVIS_ARTIFACT_JSON entries as (list, clean_text, errors)."""
+    artifacts = []
+    errors = []
+    clean_lines = []
+    for line in str(stdout_text or "").splitlines():
+        if line.startswith("JARVIS_ARTIFACT_JSON:"):
+            raw = line.split("JARVIS_ARTIFACT_JSON:", 1)[1]
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("path") is not None:
+                artifacts.append({"path": str(parsed.get("path")), "label": parsed.get("label")})
+            else:
+                errors.append({"raw": raw[:200], "error": "malformed_artifact_json"})
+        else:
+            clean_lines.append(line)
+    return artifacts, "\n".join(clean_lines), errors
+
+
+# copied verbatim from jarvis-ctl _sanitize_artifact_basename (keep in sync)
+def _sanitize_artifact_basename(path, used=None):
+    """Sanitize artifact basename for local storage."""
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", str(path or "").replace("\\", "/").rstrip("/").split("/")[-1])
+    if not base or base in (".", ".."):
+        base = "artifact"
+    if used is not None:
+        if base in used:
+            stem = base
+            suffix = ""
+            if "." in base[1:]:
+                stem, ext = base.rsplit(".", 1)
+                suffix = "." + ext
+            n = 2
+            candidate = "%s_%d%s" % (stem, n, suffix)
+            while candidate in used:
+                n += 1
+                candidate = "%s_%d%s" % (stem, n, suffix)
+            base = candidate
+        used.add(base)
+    return base
+
+
+def _phone_colab_bin():
+    return shutil.which("colab") or str(Path.home() / ".local/bin/colab")
+
+
+# copied verbatim from jarvis-ctl _decode_partial (keep in sync)
+def _decode_partial(b):
+    """Decode partial subprocess output: None->'', str passthrough, bytes utf-8/replace."""
+    if b is None:
+        return ""
+    if isinstance(b, str):
+        return b
+    if isinstance(b, (bytes, bytearray)):
+        return bytes(b).decode("utf-8", errors="replace")
+    return str(b)
+
+
+def _job_timeout_sec():
+    try:
+        return int(os.environ.get("JARVIS_JOB_TIMEOUT_SEC", "1800"))
+    except (TypeError, ValueError):
+        return 1800
+
+
+def _direct_bound_sec(proxy, sid):
+    """Direct-dispatch bound from Daytona config (best-effort).
+
+    attempts * job_exec_timeout_sec + 1200 recover allowance; fallback to
+    env JARVIS_JOB_TIMEOUT_SEC * 3 + 300 on any failure.
+    """
+    fallback = _job_timeout_sec() * 3 + 300
+    try:
+        r = exec_daytona(proxy, sid, "cat ~/jarvis/state/config.json", timeout=20, retry=False)
+        if not isinstance(r, dict) or r.get("exitCode") != 0:
+            return fallback
+        cfg = json.loads(r.get("result") or "{}")
+        if not isinstance(cfg, dict):
+            return fallback
+        timeout_sec = int(cfg.get("job_exec_timeout_sec") or _job_timeout_sec())
+        attempts = int(cfg.get("max_dispatch_retries") or 3)
+        if timeout_sec <= 0 or attempts <= 0:
+            return fallback
+        return attempts * timeout_sec + 1200
+    except Exception:
+        return fallback
+    except SystemExit:
+        return fallback
+
+
+def _phone_colab_run(colab_args, timeout=90):
+    try:
+        r = subprocess.run(
+            [_phone_colab_bin(), *colab_args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except subprocess.TimeoutExpired as e:
+        return 124, _decode_partial(e.stdout), _decode_partial(e.stderr) + f"\nphone colab command timed out after {timeout}s"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+# copied verbatim from jarvis-ctl parse_sessions_output (session-line regex; keep in sync)
+def _parse_phone_sessions(out):
+    sessions = []
+    pat = r"^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s+([^|]+)\|\s+Shape:\s+([^|]+)\|\s+Variant:\s+([^|]+)(?:\|\s+Status:\s+(.+))?$"
+    for line in (out or "").splitlines():
+        m = re.match(pat, line.strip())
+        if m:
+            sessions.append({
+                "name": m.group(1).strip(),
+                "endpoint": m.group(2).strip(),
+                "hardware": m.group(3).strip(),
+                "shape": m.group(4).strip(),
+                "variant": m.group(5).strip(),
+                "status": (m.group(6) or "UNKNOWN").strip(),
+            })
+    return sessions
+
+
+def _phone_colab_sessions():
+    rc, out, err = _phone_colab_run(["sessions"], timeout=30)
+    return (_parse_phone_sessions(out) if rc == 0 else []), {"rc": rc, "out": out[-500:], "err": err[-500:]}
+
+
+# copied verbatim from jarvis-ctl runtime_mismatch (keep in sync)
+def runtime_mismatch(requested, hardware):
+    """True only when a GPU runtime was requested but actual hardware is CPU."""
+    requested_normalized = str(requested or "").strip().lower()
+    if requested_normalized not in ("t4", "l4", "a100", "gpu"):
+        return False
+    return "cpu" in str(hardware or "").lower()
+
+
+def _ensure_phone_session(requested):
+    """Reuse jarvis-colab, else the single existing session, else create jarvis-colab.
+
+    Unnamed ("?") sessions are identified by endpoint, never by "?".
+    A GPU-class request against CPU hardware skips reuse (create path).
+    """
+    info = {"created": False, "foreign_existing": False, "reused_named": False}
+    sessions, sinfo = _phone_colab_sessions()
+    info["sessions_before"] = sessions
+    info["sessions_call"] = sinfo
+    skipped_mismatch = None
+    for s in sessions:
+        if s.get("name") == "jarvis-colab":
+            if runtime_mismatch(requested, s.get("hardware")):
+                skipped_mismatch = s
+                info["runtime_mismatch_skipped"] = s
+                info["orphaned_session"] = s
+                break
+            info["reused"] = "jarvis-colab"
+            info["reused_named"] = True
+            return "jarvis-colab", info
+    if len(sessions) == 1 and skipped_mismatch is None:
+        only = sessions[0]
+        if not runtime_mismatch(requested, only.get("hardware")):
+            only_name = only.get("name") or ""
+            ident = only.get("endpoint") if only_name in ("", "?") else only_name
+            if ident:
+                info["reused_existing"] = only
+                info["foreign_existing"] = only_name != "jarvis-colab"
+                return ident, info
+        else:
+            skipped_mismatch = only
+            info["runtime_mismatch_skipped"] = only
+            info["orphaned_session"] = only
+    flags = RELAY_RUNTIME_FLAGS.get(requested, [])
+    rc, out, err = _phone_colab_run(["new", "-s", "jarvis-colab", *flags], timeout=90)
+    info["new_attempt"] = {"rc": rc, "flags": flags, "out": out[-500:], "err": err[-500:]}
+    if rc == 0:
+        info["created"] = True
+        return "jarvis-colab", info
+    if flags:
+        rc2, out2, err2 = _phone_colab_run(["new", "-s", "jarvis-colab"], timeout=90)
+        info["new_fallback_cpu"] = {"rc": rc2, "out": out2[-500:], "err": err2[-500:]}
+        if rc2 == 0:
+            info["created"] = True
+            return "jarvis-colab", info
+    sessions2, _ = _phone_colab_sessions()
+    for s in sessions2:
+        if s.get("name") == "jarvis-colab":
+            if (skipped_mismatch is not None and skipped_mismatch.get("endpoint")
+                    and s.get("endpoint") == skipped_mismatch.get("endpoint")):
+                continue
+            info["reused_named"] = True
+            return "jarvis-colab", info
+    info["error"] = (err or out or "colab new failed")[-1000:]
+    return None, info
+
+
+def _relay_may_stop(session, ensure_info):
+    return bool(ensure_info and ensure_info.get("created"))
+
+
+def _phone_stop_session(session):
+    """Stop ONLY the target ident (named jarvis-colab may also match its endpoint)."""
+    tried = []
+    seen = set()
+
+    def _try_stop(ident):
+        if not ident or ident in seen:
+            return False
+        seen.add(ident)
+        rc, out, err = _phone_colab_run(["stop", "-s", ident], timeout=45)
+        tried.append({"session": ident, "rc": rc, "out": out.strip()[-300:], "err": err.strip()[-300:]})
+        return rc == 0
+
+    if not session:
+        return {"ok": False, "tried": tried, "note": "no session ident given"}
+    if _try_stop(session):
+        return {"ok": True, "tried": tried}
+    if session == "jarvis-colab":
+        sessions, _ = _phone_colab_sessions()
+        for s in sessions:
+            if s.get("name") == "jarvis-colab" and s.get("endpoint"):
+                if _try_stop(s["endpoint"]):
+                    return {"ok": True, "tried": tried}
+        return {"ok": False, "tried": tried, "sessions_after": sessions}
+    return {"ok": False, "tried": tried}
+
+
+def _relay_emit_alert(proxy, sid, jid, kind, message, details):
+    snippet = (
+        "import importlib.machinery, importlib.util, json\n"
+        "_loader = importlib.machinery.SourceFileLoader('jarvis_ctl', '/home/daytona/jarvis/bin/jarvis-ctl')\n"
+        "_spec = importlib.util.spec_from_loader('jarvis_ctl', _loader)\n"
+        "_mod = importlib.util.module_from_spec(_spec)\n"
+        "_loader.exec_module(_mod)\n"
+        f"_mod.emit_alert({kind!r}, {message!r}, json.loads({json.dumps(details)!r}))\n"
+        "print('ALERT_OK')\n"
+    )
+    local_snippet = None
+    remote_snippet = f"/tmp/jarvis_alert_{jid}.py"
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=str(Path.home()), delete=False, encoding="utf-8") as tf:
+            tf.write(snippet)
+            local_snippet = tf.name
+        upload_daytona(proxy, sid, local_snippet, remote_snippet)
+        r = exec_daytona(proxy, sid, f"python3 {remote_snippet}", timeout=30)
+        exec_daytona(proxy, sid, f"rm -f {remote_snippet}", timeout=20)
+        _alert_code = _exit_code_or_fail(r, "relay emit_alert")
+        return {"ok": _alert_code == 0 and "ALERT_OK" in (r.get("result") or ""),
+                "exitCode": _alert_code, "result": (r.get("result") or "")[-500:]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:500]}
+    finally:
+        if local_snippet and os.path.exists(local_snippet):
+            os.unlink(local_snippet)
+
+
+def _relay_lease_path():
+    return Path.home() / "jarvis-phone" / "relay-lease.json"
+
+
+def _write_relay_lease(job_id, session):
+    # Atomic phone-side write (tmp + rename) so ram-guard never reads a torn lease.
+    tmp_path = None
+    try:
+        path = _relay_lease_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(path.name + ".tmp%d" % os.getpid())
+        tmp_path.write_text(json.dumps({"pid": os.getpid(), "job_id": job_id, "session": session, "epoch": int(time.time())}) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
+        tmp_path = None
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            if tmp_path is not None and Path(tmp_path).exists():
+                Path(tmp_path).unlink()
+        except Exception:
+            pass
+
+
+def _remove_relay_lease():
+    try:
+        _relay_lease_path().unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _fetch_remote_job(proxy, sid, job_id):
+    try:
+        r = exec_daytona(proxy, sid, f"cat /home/daytona/jarvis/state/jobs/{job_id}.json", timeout=30)
+        if _exit_code_or_fail(r, "fetch remote job") == 0:
+            got = json.loads(r.get("result") or "{}")
+            if isinstance(got, dict):
+                return got
+    except Exception:
+        pass
+    except SystemExit:
+        pass
+    return {}
+
+
+def _relay_upload_job(proxy, sid, job_obj, job_id):
+    # Temp+rename upload so a concurrent reader never sees a torn job file:
+    # upload to <path>.tmp<rand>, then exec mv onto the real path.
+    tmp_job = None
+    remote_path = f"/home/daytona/jarvis/state/jobs/{job_id}.json"
+    tmp_remote = f"{remote_path}.tmp{time.time_ns()}"
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", dir=str(Path.home()), delete=False, encoding="utf-8") as tf:
+            tf.write(json.dumps(job_obj, indent=2) + "\n")
+            tmp_job = tf.name
+        upload_daytona(proxy, sid, tmp_job, tmp_remote)
+        exec_daytona(proxy, sid, f"mv {shlex.quote(tmp_remote)} {shlex.quote(remote_path)}", timeout=30)
+    finally:
+        if tmp_job and os.path.exists(tmp_job):
+            os.unlink(tmp_job)
+
+
+def _relay_upload_job_best_effort(proxy, sid, job_obj, job_id):
+    try:
+        _relay_upload_job(proxy, sid, job_obj, job_id)
+        return True
+    except SystemExit:
+        return False
+    except Exception:
+        return False
+
+
+def _relay_note_orphaned_session(proxy, sid, job_id, session, ensure_info, alerted=None):
+    """Record + alert a mismatch-skipped session left running (best-effort)."""
+    if not isinstance(ensure_info, dict):
+        return None
+    orphan = ensure_info.get("orphaned_session") or ensure_info.get("runtime_mismatch_skipped")
+    if not orphan:
+        return None
+    if isinstance(orphan, dict):
+        key = str(orphan.get("endpoint") or orphan.get("name") or orphan)
+    else:
+        key = str(orphan)
+    if alerted is not None:
+        if key in alerted:
+            return None
+        alerted.add(key)
+    try:
+        return _relay_emit_alert(
+            proxy, sid, job_id, "COLAB_ORPHAN_SESSION",
+            f"Phone relay skipped mismatched Colab session {key!r} for job {job_id}; session left running",
+            {"job_id": job_id, "session": session, "orphaned_session": orphan, "reason": "runtime_mismatch"})
+    except SystemExit:
+        return None
+    except Exception:
+        return None
+
+
+def _relay_lesson_suggestions(proxy, sid, error_text):
+    """Best-effort read-only lesson suggestions via ctl lessons suggest."""
+    try:
+        query = str(error_text or "").strip()[:500] or "job failed"
+        cmd = ("PATH=$HOME/.local/bin:$PATH jarvis-ctl lessons suggest --for "
+               + shlex.quote(query) + " --limit 3 --json")
+        r = exec_daytona(proxy, sid, cmd, timeout=30)
+        if not isinstance(r, dict) or r.get("exitCode") != 0:
+            return []
+        parsed = json.loads(r.get("result") or "{}")
+        if not isinstance(parsed, dict):
+            return []
+        suggestions = parsed.get("suggestions")
+        if suggestions is None:
+            suggestions = parsed.get("lessons")
+        return suggestions if isinstance(suggestions, list) else []
+    except Exception:
+        return []
+    except SystemExit:
+        return []
+
+
+def _relay_artifacts_local_dir(job_id):
+    return Path.home() / "jarvis-phone" / "relay-artifacts" / job_id
+
+
+def _run_phone_relay(s, proxy, src, remote, args, parsed_direct, direct_result, direct_exit_code):
+    sid = s["id"]
+    job_id = None
+    if isinstance(parsed_direct, dict):
+        job_obj = parsed_direct.get("job") if isinstance(parsed_direct.get("job"), dict) else {}
+        job_id = job_obj.get("job_id") or parsed_direct.get("job_id")
+    if not job_id:
+        job_id = f"job-{int(time.time())}"
+    job_id = re.sub(r"[^A-Za-z0-9_.\-]+", "-", str(job_id)).strip("-.") or f"job-{int(time.time())}"
+
+    prior_remote = _fetch_remote_job(proxy, sid, job_id)
+    checkpoint = prior_remote.get("checkpoint") or {}
+
+    script_text = src.read_text(encoding="utf-8", errors="replace")
+    requested = _normalize_relay_workload(getattr(args, "workload", "auto"), script_text)
+
+    attempts_log = []
+    failure_class = None
+    final_clean, final_err, final_rc = "", "", 1
+    attempt_used = 0
+    success = False
+    relay_error = None
+    relay_artifacts_raw = []
+    artifact_manifest = []
+    artifact_errors = []
+    claim_started_epoch = None
+    early_claim_uploaded = False
+    progress_uploads = 0
+    cancelled_by_operator = False
+    compile_failed = False
+    compile_error = None
+    alerted_orphans = set()
+    session = None
+    ensure_info = {"created": False, "foreign_existing": False, "reused_named": False}
+
+    # Relay compile preflight (raw + wrapped) BEFORE ensuring any session:
+    # a SyntaxError must not burn a Colab session (parity with ctl dispatch).
+    try:
+        compile(script_text, str(src), "exec")
+        compile(_wrap_script_with_checkpoint(script_text, job_id, checkpoint), "<jarvis-wrapped>", "exec")
+    except Exception as exc:
+        compile_failed = True
+        failure_class = "fatal"
+        compile_error = f"compile preflight failed: {type(exc).__name__}: {exc}"
+        relay_error = compile_error
+        ensure_info["compile_preflight_failed"] = True
+        ensure_info["error"] = compile_error
+        attempts_log.append(f"=== Relay compile preflight failed @ {_relay_now_iso()} ===\n{compile_error}\n")
+
+    if compile_failed:
+        pass
+    elif isinstance(prior_remote, dict) and prior_remote.get("status") == "cancelled":
+        # Tombstone fetched fresh at relay start: never resurrect a cancelled job.
+        cancelled_by_operator = True
+        relay_error = "cancelled_by_operator"
+        ensure_info["cancelled_by_operator"] = True
+        attempts_log.append(f"=== Relay tombstone honoured @ {_relay_now_iso()} ===\njob status=cancelled; not ensuring a session\n")
+    else:
+        session, ensure_info = _ensure_phone_session(requested)
+        _relay_note_orphaned_session(proxy, sid, job_id, session, ensure_info, alerted_orphans)
+    active_ensure_info = ensure_info
+
+    if session is None:
+        if compile_failed:
+            relay_error = compile_error
+        elif cancelled_by_operator:
+            relay_error = "cancelled_by_operator"
+        else:
+            relay_error = ensure_info.get("error") or "could not ensure a phone Colab session"
+            attempts_log.append(f"=== Relay ensure-session failed @ {_relay_now_iso()} ===\n{relay_error}\n")
+    else:
+        _write_relay_lease(job_id, session)
+        claim_started_epoch = int(time.time())
+        try:
+            claim_started_epoch = int(prior_remote.get("started_epoch") or claim_started_epoch)
+        except Exception:
+            claim_started_epoch = int(time.time())
+        _claim_job = dict(prior_remote)
+        _claim_job.update({
+            "job_id": job_id,
+            "script": remote,
+            "workload": requested,
+            "status": "running",
+            "mode": "relay",
+            "attempt": 0,
+            "max_attempts": 3,
+            "failure_class": None,
+            "checkpoint": checkpoint,
+            "log_path": f"/home/daytona/jarvis/logs/{job_id}.log",
+            "created_at": prior_remote.get("created_at") or _relay_now_iso(),
+            "updated_at": _relay_now_iso(),
+            "updated_epoch": int(time.time()),
+            "error": None,
+            "started_epoch": claim_started_epoch,
+            "relay": {"session": session, "ensure": ensure_info, "orphaned_session": ensure_info.get("orphaned_session") or ensure_info.get("runtime_mismatch_skipped"), "direct_exit_code": direct_exit_code, "direct_excerpt": (direct_result or "")[-1000:]},
+        })
+        early_claim_uploaded = _relay_upload_job_best_effort(proxy, sid, _claim_job, job_id)
+        attempts_log.append(f"=== Relay claim (early job upload ok={early_claim_uploaded}) @ {_relay_now_iso()} ===\n")
+        backoffs = [2, 5, 10]
+        try:
+            for attempt in range(1, 4):
+                attempt_used = attempt
+                _write_relay_lease(job_id, session)  # refresh lease per attempt
+                wrapped = _wrap_script_with_checkpoint(script_text, job_id, checkpoint)
+                tmp_script = None
+                try:
+                    # Wrapped script must live under $HOME: the phone colab wrapper
+                    # binds $HOME into its container with the same path, but not $TMPDIR.
+                    with tempfile.NamedTemporaryFile("w", suffix=".py", dir=str(Path.home()), delete=False, encoding="utf-8") as tf:
+                        tf.write(wrapped)
+                        tmp_script = tf.name
+                    rc, out, err = _phone_colab_run(["exec", "-s", session, "-f", tmp_script], timeout=_job_timeout_sec())
+                finally:
+                    if tmp_script and os.path.exists(tmp_script):
+                        os.unlink(tmp_script)
+                _art_found, _clean_no_art, _art_extract_errors = extract_artifacts(out)
+                for _a in _art_found:
+                    if _a not in relay_artifacts_raw:
+                        relay_artifacts_raw.append(_a)
+                for _ae in _art_extract_errors:
+                    if _ae not in artifact_errors:
+                        artifact_errors.append(_ae)
+                checkpoint, clean = _extract_checkpoints(_clean_no_art, checkpoint)
+                final_clean, final_err, final_rc = clean, err, rc
+                attempts_log.append(f"=== Relay attempt {attempt} @ {_relay_now_iso()} session={session} rc={rc} ===\n{clean}\n{err}\n")
+                _attempt_failure = None if rc == 0 else classify_failure(rc, out, err)
+                if rc != 0:
+                    relay_error = (err or clean or f"colab exec rc={rc}")[-1000:]
+                    failure_class = _attempt_failure
+                # Fetch-fresh merge before EACH progress upload: never clobber a
+                # fresher remote record (e.g. an operator tombstone) with stale state.
+                _fresh_progress = _fetch_remote_job(proxy, sid, job_id)
+                _progress_base = _fresh_progress if isinstance(_fresh_progress, dict) and _fresh_progress else dict(prior_remote)
+                _progress_cancelled = isinstance(_fresh_progress, dict) and _fresh_progress.get("status") == "cancelled"
+                _progress_job = dict(_progress_base)
+                _progress_job.update({
+                    "job_id": job_id,
+                    "script": remote,
+                    "workload": requested,
+                    "status": "running",
+                    "mode": "relay",
+                    "attempt": attempt,
+                    "max_attempts": 3,
+                    "failure_class": _attempt_failure,
+                    "checkpoint": checkpoint,
+                    "log_path": f"/home/daytona/jarvis/logs/{job_id}.log",
+                    "created_at": _progress_base.get("created_at") or prior_remote.get("created_at") or _relay_now_iso(),
+                    "updated_at": _relay_now_iso(),
+                    "updated_epoch": int(time.time()),
+                    "error": relay_error if rc != 0 else None,
+                    "started_epoch": _progress_base.get("started_epoch") or claim_started_epoch or prior_remote.get("started_epoch"),
+                    "stdout_tail": clean[-2000:],
+                    "artifacts_raw": list(relay_artifacts_raw),
+                    "relay": {"session": session, "ensure": active_ensure_info, "orphaned_session": (active_ensure_info.get("orphaned_session") or active_ensure_info.get("runtime_mismatch_skipped")) if isinstance(active_ensure_info, dict) else None, "attempt": attempt},
+                })
+                if _progress_cancelled:
+                    _progress_job["status"] = "cancelled"
+                    _progress_job["failure_class"] = _fresh_progress.get("failure_class")
+                    _progress_job["error"] = "cancelled_by_operator"
+                if _relay_upload_job_best_effort(proxy, sid, _progress_job, job_id):
+                    progress_uploads += 1
+                if _progress_cancelled:
+                    cancelled_by_operator = True
+                    success = False
+                    failure_class = _fresh_progress.get("failure_class")
+                    relay_error = "cancelled_by_operator"
+                    attempts_log.append(f"=== Relay tombstone honoured after attempt {attempt} @ {_relay_now_iso()} ===\njob status=cancelled; stopping relay without overwriting\n")
+                    break
+                if rc == 0:
+                    success = True
+                    failure_class = None
+                    break
+                if failure_class == "fatal":
+                    break
+                if attempt < 3:
+                    time.sleep(backoffs[attempt - 1])
+                    if _relay_may_stop(session, active_ensure_info):
+                        stop_res = _phone_stop_session(session)
+                        attempts_log.append(f"=== Relay recreate after attempt {attempt}: stop={json.dumps(stop_res)[:500]} ===\n")
+                    else:
+                        attempts_log.append(f"=== Relay recreate after attempt {attempt}: skipped stop of pre-existing foreign session {session!r} (left running) ===\n")
+                    new_session, recreate_info = _ensure_phone_session(requested)
+                    ensure_info[f"recreate_{attempt}"] = recreate_info
+                    _relay_note_orphaned_session(proxy, sid, job_id, new_session, recreate_info, alerted_orphans)
+                    if new_session is None:
+                        relay_error = recreate_info.get("error") or relay_error
+                        break
+                    session = new_session
+                    active_ensure_info = recreate_info
+
+        finally:
+            _remove_relay_lease()
+    # Terminal harvest parity: download on success OR terminal failure while
+    # the session is still alive (accumulated across attempts above).
+    if relay_artifacts_raw and session and not cancelled_by_operator:
+        try:
+            _MAX_ARTIFACTS = 20
+            _MAX_ARTIFACT_TOTAL = 200 * 1024 * 1024
+            _total_artifact_bytes = 0
+            _art_dir = _relay_artifacts_local_dir(job_id)
+            _art_dir.mkdir(parents=True, exist_ok=True)
+            _used_names = set()
+            for _entry in relay_artifacts_raw:
+                _path = _entry.get("path") if isinstance(_entry, dict) else None
+                _label = _entry.get("label") if isinstance(_entry, dict) else None
+                if not isinstance(_path, str) or not _path.startswith("/content/") or ".." in _path.split("/"):
+                    artifact_errors.append({"path": _path, "label": _label, "error": "invalid artifact path (must be under /content/ without ..)"})
+                    continue
+                if len(artifact_manifest) >= _MAX_ARTIFACTS:
+                    artifact_errors.append({"path": _path, "label": _label, "error": "artifact count cap exceeded (max_artifacts_per_job=20)", "limit": _MAX_ARTIFACTS})
+                    break
+                _name = _sanitize_artifact_basename(_path, _used_names)
+                _local = _art_dir / _name
+                try:
+                    _drc, _dout, _derr = _phone_colab_run(["download", "-s", session, _path, str(_local)], timeout=180)
+                except Exception as _e:
+                    artifact_errors.append({"path": _path, "label": _label, "error": str(_e)[:500]})
+                    continue
+                if _drc != 0:
+                    artifact_errors.append({"path": _path, "label": _label, "error": (_derr or _dout or f"download rc={_drc}")[-500:], "rc": _drc})
+                    continue
+                try:
+                    _size = _local.stat().st_size
+                except Exception as _e:
+                    artifact_errors.append({"path": _path, "label": _label, "error": f"downloaded artifact missing: {_e}"[:500]})
+                    continue
+                if _size > 50 * 1024 * 1024:
+                    try:
+                        _local.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    artifact_errors.append({"path": _path, "label": _label, "error": "artifact exceeds 50MB cap", "size": _size})
+                    continue
+                if _total_artifact_bytes + _size > _MAX_ARTIFACT_TOTAL:
+                    try:
+                        _local.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    artifact_errors.append({"path": _path, "label": _label, "error": "artifact total cap exceeded (max_artifact_total_mb=200)", "size": _size, "limit": _MAX_ARTIFACT_TOTAL})
+                    break
+                _remote_art = f"/home/daytona/jarvis/artifacts/{job_id}/{_name}"
+                try:
+                    upload_daytona(proxy, sid, str(_local), _remote_art)
+                except SystemExit as _e:
+                    artifact_errors.append({"path": _path, "label": _label, "error": str(_e)[:500]})
+                    continue
+                except Exception as _e:
+                    artifact_errors.append({"path": _path, "label": _label, "error": str(_e)[:500]})
+                    continue
+                _total_artifact_bytes += _size
+                artifact_manifest.append({"path": _path, "label": _label, "size": _size, "remote_path": _remote_art, "stored_path": _remote_art, "local_path": str(_local), "storage": "daytona"})
+        except SystemExit as _e:
+            artifact_errors.append({"error": str(_e)[:500]})
+        except Exception as _e:
+            artifact_errors.append({"error": str(_e)[:500]})
+
+    if compile_failed:
+        stop_result = {"ok": True, "skipped": True, "note": "compile preflight failed; no session ensured"}
+    elif session and _relay_may_stop(session, active_ensure_info):
+        stop_result = _phone_stop_session(session)
+    elif session:
+        stop_result = {"ok": True, "skipped": True, "note": "pre-existing foreign session left running", "session": session}
+    elif cancelled_by_operator:
+        stop_result = {"ok": True, "skipped": True, "note": "cancelled_by_operator; no session to stop"}
+    else:
+        stop_result = {"ok": False, "tried": [], "note": "no session to stop"}
+
+    if cancelled_by_operator:
+        relay_error = "cancelled_by_operator"
+    elif success:
+        relay_error = None
+    elif not relay_error:
+        relay_error = (final_err or final_clean or f"colab exec rc={final_rc}")[-1000:]
+
+    fresh_remote = _fetch_remote_job(proxy, sid, job_id)
+    _final_cancelled = bool(cancelled_by_operator or (isinstance(fresh_remote, dict) and fresh_remote.get("status") == "cancelled"))
+    if _final_cancelled and not cancelled_by_operator:
+        cancelled_by_operator = True
+        attempts_log.append(f"=== Relay tombstone honoured at final merge @ {_relay_now_iso()} ===\njob status=cancelled; keeping cancelled\n")
+    if _final_cancelled:
+        success = False
+        failure_class = fresh_remote.get("failure_class") if isinstance(fresh_remote, dict) else failure_class
+        relay_error = "cancelled_by_operator"
+    _merged_ckpt = dict(fresh_remote.get("checkpoint")) if isinstance(fresh_remote.get("checkpoint"), dict) else {}
+    if isinstance(checkpoint, dict):
+        _merged_ckpt.update(checkpoint)
+    checkpoint = _merged_ckpt
+    job = dict(fresh_remote)
+    job.update({
+        "job_id": job_id,
+        "script": remote,
+        "workload": requested,
+        "status": "cancelled" if _final_cancelled else ("completed" if success else "failed"),
+        "attempt": attempt_used,
+        "max_attempts": 3,
+        "failure_class": None if success else failure_class,
+        "checkpoint": checkpoint,
+        "log_path": f"/home/daytona/jarvis/logs/{job_id}.log",
+        "created_at": fresh_remote.get("created_at") or prior_remote.get("created_at") or _relay_now_iso(),
+        "updated_at": _relay_now_iso(),
+        "updated_epoch": int(time.time()),
+        "started_epoch": fresh_remote.get("started_epoch") or prior_remote.get("started_epoch") or claim_started_epoch,
+        "artifacts": artifact_manifest,
+        "artifact_errors": artifact_errors,
+        "stdout_tail": final_clean[-2000:],
+        "error": relay_error,
+        "mode": "relay",
+        "relay": {
+            "session": session,
+            "failure_class": failure_class,
+            "ensure": ensure_info,
+            "orphaned_session": ensure_info.get("orphaned_session") or ensure_info.get("runtime_mismatch_skipped") or ((active_ensure_info.get("orphaned_session") or active_ensure_info.get("runtime_mismatch_skipped")) if isinstance(active_ensure_info, dict) else None),
+            "stop": stop_result,
+            "direct_exit_code": direct_exit_code,
+            "direct_excerpt": (direct_result or "")[-1000:],
+        },
+    })
+
+    try:
+        _started_val = int(job.get("started_epoch") or 0)
+    except Exception:
+        _started_val = 0
+    if _started_val > 0:
+        job["finished_epoch"] = int(time.time())
+        job["duration_sec"] = max(0, job["finished_epoch"] - _started_val)
+
+    composed_log = (
+        f"=== Phone-relay dispatch for {job_id} @ {_relay_now_iso()} ===\n"
+        f"Direct Daytona dispatch failed (exit {direct_exit_code}); "
+        "Daytona Tier-1 egress blocks the Colab tunnel, so the phone colab CLI executed the job.\n"
+        f"--- Direct result excerpt ---\n{(direct_result or '')[-2000:]}\n"
+        + "".join(attempts_log)
+        + f"\n=== Relay stopped phone session: {json.dumps(stop_result)[:1000]} ===\n"
+    )
+
+    writeback = {}
+    try:
+        exec_daytona(proxy, sid, "mkdir -p /home/daytona/jarvis/logs /home/daytona/jarvis/state/jobs", timeout=20)
+        tmp_log = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".log", dir=str(Path.home()), delete=False, encoding="utf-8") as tf:
+                tf.write(composed_log)
+                tmp_log = tf.name
+            upload_daytona(proxy, sid, tmp_log, f"/home/daytona/jarvis/logs/{job_id}.log")
+            writeback["log_uploaded"] = True
+        finally:
+            if tmp_log and os.path.exists(tmp_log):
+                os.unlink(tmp_log)
+
+        # Job upload BEFORE alert emit (B3): remote job record first.
+        _relay_upload_job(proxy, sid, job, job_id)
+        writeback["job_uploaded"] = True
+        kind = "JOB_DONE" if success else "JOB_FAILED"
+        msg = f"Job {job_id} {'completed' if success else 'failed'} via phone relay (Daytona direct egress blocked)"
+        alert_res = _relay_emit_alert(proxy, sid, job_id, kind, msg,
+                                      {"job_id": job_id, "mode": "relay", "attempt": attempt_used, "session": session})
+        writeback["alert"] = alert_res
+        job["relay"]["alert"] = alert_res
+        job["updated_at"] = _relay_now_iso()
+        job["updated_epoch"] = int(time.time())
+    except SystemExit as e:
+        writeback["error"] = str(e)[:1000]
+    except Exception as e:
+        writeback["error"] = str(e)[:1000]
+
+    ok = bool(success and writeback.get("job_uploaded") and writeback.get("log_uploaded"))
+    envelope = {
+        "ok": ok,
+        "mode": "relay",
+        "job": job,
+        "stdout_tail": job.get("stdout_tail", ""),
+        "stdout": final_clean,
+        "relay_stop": stop_result,
+        "writeback": writeback,
+    }
+    if not success:
+        envelope["error"] = relay_error
+        try:
+            envelope["lesson_suggestions"] = _relay_lesson_suggestions(proxy, sid, relay_error)
+        except Exception:
+            envelope["lesson_suggestions"] = []
+        except SystemExit:
+            envelope["lesson_suggestions"] = []
+    else:
+        envelope["lesson_suggestions"] = []
+    _remove_relay_lease()
+    return ok, envelope
+
+
+def cmd_status(args):
+    s, proxy, api_ms = find_or_create_daytona(create_if_missing=False)
+    r = exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl status --json", timeout=40)
+    try:
+        dj = json.loads(r.get("result", "{}"))
+    except Exception:
+        dj = {"raw": r.get("result", "")}
+    phone_colab = local_colab_usage_and_sessions()
+    if args.json:
+        print(json.dumps({
+            "daytona_sandbox": {k: s.get(k) for k in ("id", "name", "state", "cpu", "memory", "disk", "snapshot", "autoStopInterval", "autoPauseInterval", "autoArchiveInterval", "autoDeleteInterval", "ttl", "target")},
+            "latency_ms": {"daytona_api": api_ms, "daytona_toolbox_exec": r["rtt_ms"]},
+            "daytona_jarvis": dj,
+            "phone_colab": phone_colab,
+        }, indent=2))
+        return
+
+    dh = dj.get("daytona", {})
+    snap = dj.get("colab_snapshot", {})
+    cauth = dj.get("colab_auth", {})
+    jobs = dj.get("jobs_summary", {})
+    alerts = dj.get("recent_alerts", [])
+
+    print("=== JARVIS CLOUD STATUS ===")
+    print(f"Daytona  : {s.get('name')} ({s.get('state')}) | {s.get('cpu')}cpu/{s.get('memory')}GB/{s.get('disk')}GB | region={s.get('target')} | autoStop={s.get('autoStopInterval')} autoDelete={s.get('autoDeleteInterval')} autoArchive={s.get('autoArchiveInterval')}m")
+    print(f"Host Load: RAM avail {dh.get('mem_avail_mb')}/{dh.get('mem_total_mb')} MB | Disk free {dh.get('disk_free_gb')}/{dh.get('disk_total_gb')} GB | Watchdog={'UP pid=' + str(dh.get('watchdog_pid')) if dh.get('watchdog_running') else 'DOWN'}")
+    print(f"Latency  : phone->Daytona API {api_ms} ms | toolbox exec {r['rtt_ms']} ms")
+    print(f"ColabAuth: Daytona={'READY (' + str(cauth.get('provider')) + ')' if cauth.get('ready') else 'BLOCKED (needs user OAuth2/ADC consent inside jarvis-host)'}")
+    live = dj.get("colab_live_sessions") or phone_colab.get("sessions") or []
+    print(f"Colab    : session={snap.get('session_name')} runtime={snap.get('runtime_actual') or 'cpu'} | live={live}")
+    print(f"Quota    : {phone_colab.get('usage') or 'unavailable'}")
+    print(f"Jobs     : total={jobs.get('total', 0)} running={jobs.get('running', 0)} completed={jobs.get('completed', 0)} failed={jobs.get('failed', 0)}")
+    hb = dj.get("heartbeat") if isinstance(dj.get("heartbeat"), dict) else {}
+    lessons_summary = dj.get("lessons_summary") if isinstance(dj.get("lessons_summary"), dict) else {}
+    stuck_jobs = dj.get("stuck_jobs") if isinstance(dj.get("stuck_jobs"), list) else []
+    print(f"Heartbeat: present={hb.get('present')} age_sec={hb.get('age_sec')} stale={hb.get('stale')}")
+    print(f"Lessons  : count={lessons_summary.get('count', 0)}")
+    print(f"Stuck    : count={len(stuck_jobs)} jobs={stuck_jobs}")
+    if alerts:
+        last = alerts[-1]
+        print(f"Alert    : [{last.get('ts')}] {last.get('kind')}: {last.get('message')}")
+
+
+def _exit_code_or_fail(result, label="jarvis-ctl"):
+    code = result.get("exitCode") if isinstance(result, dict) else None
+    if code is None:
+        print(f"jarvis-cloud: {label} returned no exitCode (missing); treating as failure", file=sys.stderr)
+        return 1
+    try:
+        return int(code)
+    except Exception:
+        print(f"jarvis-cloud: {label} returned non-integer exitCode {code!r}; treating as failure", file=sys.stderr)
+        return 1
+
+
+def cmd_simple_ctl(ctl_args, timeout=120):
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    cmd = "PATH=$HOME/.local/bin:$PATH jarvis-ctl " + shlex.join(ctl_args)
+    r = exec_daytona(proxy, s["id"], cmd, timeout=timeout)
+    print(r.get("result", ""))
+    sys.exit(_exit_code_or_fail(r, "jarvis-ctl"))
+
+
+def summarize_briefing(doctor, healthz, status):
+    errors = []
+    doctor_d = doctor if isinstance(doctor, dict) else {}
+    if not isinstance(doctor, dict) or not doctor:
+        errors.append("doctor payload missing/invalid")
+    healthz_d = healthz if isinstance(healthz, dict) else {}
+    if not isinstance(healthz, dict) or not healthz:
+        errors.append("healthz payload missing/invalid")
+    status_d = status if isinstance(status, dict) else {}
+    if not isinstance(status, dict) or not status:
+        errors.append("status payload missing/invalid")
+
+    doctor_checks = doctor_d.get("checks") if isinstance(doctor_d.get("checks"), dict) else {}
+
+    if isinstance(status_d.get("heartbeat"), dict):
+        hb_src = status_d.get("heartbeat")
+    elif isinstance(doctor_checks.get("heartbeat"), dict):
+        hb_src = doctor_checks.get("heartbeat")
+    else:
+        hb_src = {}
+
+    def _hb(key, default):
+        value = hb_src.get(key)
+        return default if value is None else value
+
+    heartbeat = {
+        "present": _hb("present", False),
+        "stale": _hb("stale", False),
+        "age_sec": hb_src.get("age_sec"),
+        "deadman_ping_configured": _hb("deadman_ping_configured", False),
+    }
+
+    lessons_count = None
+    status_lessons = status_d.get("lessons_summary") if isinstance(status_d.get("lessons_summary"), dict) else {}
+    if status_lessons.get("count") is not None:
+        lessons_count = status_lessons.get("count")
+    else:
+        doctor_lessons = doctor_checks.get("lessons") if isinstance(doctor_checks.get("lessons"), dict) else {}
+        if doctor_lessons.get("count") is not None:
+            lessons_count = doctor_lessons.get("count")
+
+    if isinstance(status_d.get("stuck_jobs"), list):
+        stuck_jobs = list(status_d.get("stuck_jobs"))
+    elif isinstance(doctor_checks.get("stuck_jobs"), list):
+        stuck_jobs = list(doctor_checks.get("stuck_jobs"))
+    else:
+        stuck_jobs = []
+
+    jobs_summary = status_d.get("jobs_summary") if isinstance(status_d.get("jobs_summary"), dict) else {}
+    jobs = {}
+    for key in ("total", "running", "completed", "failed"):
+        value = jobs_summary.get(key)
+        jobs[key] = value if value is not None else 0
+
+    if doctor_checks.get("failed_jobs") is not None:
+        failed_jobs = doctor_checks.get("failed_jobs")
+    elif jobs_summary.get("failed") is not None:
+        failed_jobs = jobs_summary.get("failed")
+    else:
+        failed_jobs = 0
+
+    config_errors = list(doctor_checks.get("config_errors")) if isinstance(doctor_checks.get("config_errors"), list) else []
+    suggestions = list(doctor_d.get("suggestions")) if isinstance(doctor_d.get("suggestions"), list) else []
+
+    recent_alerts = []
+    raw_alerts = status_d.get("recent_alerts")
+    if isinstance(raw_alerts, list):
+        for entry in raw_alerts:
+            if isinstance(entry, dict):
+                recent_alerts.append({"ts": entry.get("ts"), "kind": entry.get("kind")})
+        recent_alerts = recent_alerts[-3:]
+
+    return {
+        "verdict": doctor_d.get("verdict") or None,
+        "ready": healthz_d.get("ready") if "ready" in healthz_d else None,
+        "ctl_version": doctor_d.get("ctl_version") or healthz_d.get("ctl_version") or None,
+        "heartbeat": heartbeat,
+        "stuck_jobs": stuck_jobs,
+        "failed_jobs": failed_jobs,
+        "jobs": jobs,
+        "recent_alerts": recent_alerts,
+        "lessons_count": lessons_count,
+        "config_errors": config_errors,
+        "suggestions": suggestions,
+        "errors": errors,
+    }
+
+
+def cmd_briefing(args):
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+
+    def _parse_ctl(result):
+        if not isinstance(result, dict):
+            return {}
+        code = result.get("exitCode")
+        if isinstance(code, bool):
+            return {}
+        if isinstance(code, int):
+            pass
+        elif isinstance(code, str):
+            try:
+                int(code)
+            except Exception:
+                return {}
+        else:
+            return {}
+        raw = result.get("result", "{}")
+        if isinstance(raw, dict):
+            return raw
+        try:
+            return json.loads(raw if raw is not None else "{}")
+        except Exception:
+            return {}
+
+    doctor = _parse_ctl(exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl doctor --json", timeout=60))
+    healthz = _parse_ctl(exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl healthz --json", timeout=60))
+    status = _parse_ctl(exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl status --json", timeout=60))
+
+    summary = summarize_briefing(doctor, healthz, status)
+    try:
+        _quota_info = local_colab_usage_and_sessions()
+    except Exception:
+        _quota_info = {"usage": None, "sessions": None}
+    if not isinstance(_quota_info, dict):
+        _quota_info = {"usage": None, "sessions": None}
+    summary["quota"] = _quota_info.get("usage")
+    summary["phone_sessions"] = _quota_info.get("sessions")
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+    else:
+        hb = summary.get("heartbeat") if isinstance(summary.get("heartbeat"), dict) else {}
+        jobs = summary.get("jobs") if isinstance(summary.get("jobs"), dict) else {}
+        alerts = summary.get("recent_alerts") if isinstance(summary.get("recent_alerts"), list) else []
+        suggestions = summary.get("suggestions") if isinstance(summary.get("suggestions"), list) else []
+        stuck_jobs = summary.get("stuck_jobs") if isinstance(summary.get("stuck_jobs"), list) else []
+        print(f"Verdict: {summary.get('verdict')} ready={summary.get('ready')} ctl_version={summary.get('ctl_version')}")
+        print(f"Heartbeat: present={hb.get('present')} stale={hb.get('stale')} age_sec={hb.get('age_sec')} deadman_ping_configured={hb.get('deadman_ping_configured')}")
+        print(f"Jobs: total={jobs.get('total', 0)} running={jobs.get('running', 0)} completed={jobs.get('completed', 0)} failed={jobs.get('failed', 0)} failed_jobs={summary.get('failed_jobs')} stuck={len(stuck_jobs)}")
+        print(f"Recent alerts: {len(alerts)}")
+        for alert in alerts:
+            if isinstance(alert, dict):
+                print(f"  [{alert.get('ts')}] {alert.get('kind')}")
+        print(f"Suggestions: {len(suggestions)}")
+        if summary.get("quota"):
+            print(f"Quota: {summary.get('quota')}")
+    sys.exit(1 if (summary.get("verdict") == "critical" or summary.get("ready") is False) else 0)
+
+
+def compare_versions(local_version, live_version):
+    def _is_unknown(value):
+        return not isinstance(value, str) or not value.strip()
+
+    unknown = _is_unknown(local_version) or _is_unknown(live_version)
+    drift = (not unknown) and str(local_version) != str(live_version)
+    return {"local": local_version, "live": live_version, "drift": drift, "unknown": unknown}
+
+
+def local_ctl_version():
+    try:
+        text = (REPO_DIR / "daytona" / "bin" / "jarvis-ctl").read_text(encoding="utf-8")
+        match = re.search(r'^CTL_VERSION = "([^"]+)"', text, re.MULTILINE)
+        return match.group(1) if match else None
+    except Exception:
+        return None
+
+
+def cmd_version(args):
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    result = exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl healthz --json", timeout=60)
+    live = None
+    try:
+        if isinstance(result, dict) and result.get("exitCode") is not None:
+            raw = result.get("result")
+            if isinstance(raw, dict):
+                payload = raw
+            else:
+                payload = json.loads(raw if raw is not None else "{}")
+            live = payload.get("ctl_version") if isinstance(payload, dict) else None
+    except Exception:
+        live = None
+    cmp = compare_versions(local_ctl_version(), live)
+    if getattr(args, "json", False):
+        print(json.dumps(cmp, indent=2))
+    else:
+        print(f"ctl local={cmp['local']} live={cmp['live']} drift={cmp['drift']} unknown={cmp['unknown']}")
+    sys.exit(1 if cmp["drift"] else 0)
+
+
+def probe_artex(base_url=None, timeout=5):
+    base = (base_url or os.environ.get("ARTEX_BASE_URL") or "http://127.0.0.1:8787").rstrip("/")
+    url = base + "/api/ready"
+    try:
+        resp = urllib.request.urlopen(url, timeout=timeout)
+        status = 200
+        if hasattr(resp, "__enter__") and hasattr(resp, "__exit__"):
+            with resp as _resp:
+                if hasattr(_resp, "read"):
+                    try:
+                        _resp.read()
+                    except Exception:
+                        pass
+                status = getattr(_resp, "status", None) or getattr(resp, "status", 200) or 200
+        else:
+            try:
+                if hasattr(resp, "read"):
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                status = getattr(resp, "status", 200) or 200
+            finally:
+                if hasattr(resp, "close"):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+        return {"url": url, "reachable": True, "http_status": int(status), "error": None}
+    except urllib.error.HTTPError as e:
+        try:
+            http_status = int(e.code)
+        except Exception:
+            http_status = None
+        return {"url": url, "reachable": True, "http_status": http_status, "error": str(e)}
+    except Exception as e:
+        return {"url": url, "reachable": False, "http_status": None, "error": str(e)}
+
+
+def cmd_artex(args):
+    result = probe_artex(getattr(args, "base_url", None))
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"ARTEX {result['url']}: reachable={result['reachable']} http_status={result['http_status']} error={result['error']}")
+    sys.exit(0 if result["reachable"] else 1)
+
+
+def cmd_prune(args):
+    ctl_args = ["prune"]
+    if getattr(args, "days", None) is not None:
+        ctl_args += ["--days", str(args.days)]
+    if getattr(args, "apply", False):
+        ctl_args.append("--apply")
+    if getattr(args, "json", False):
+        ctl_args.append("--json")
+    cmd_simple_ctl(ctl_args, timeout=60)
+
+
+def cmd_exec(args):
+    if not getattr(args, "command", None):
+        raise SystemExit("usage: jarvis-cloud exec <command...>")
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    remote_cmd = shlex.join(args.command)
+    r = exec_daytona(proxy, s["id"], remote_cmd, timeout=120)
+    print(r.get("result", ""))
+    sys.exit(_exit_code_or_fail(r, "jarvis-cloud exec"))
+
+
+def _phone_py_cushion(args, direct_excerpt=""):
+    """Phone one-shot cushion for py: run --code on a phone Colab session.
+
+    Returns (ok, envelope) with mode="phone-py"; stops the session only
+    when this call created it.
+    """
+    code_text = getattr(args, "code", "") or ""
+    timeout_sec = getattr(args, "timeout", None) or 300
+    requested = _normalize_relay_workload(getattr(args, "runtime", None) or "cpu", code_text)
+    tmp_script = None
+    session = None
+    ensure_info = {"created": False, "foreign_existing": False, "reused_named": False}
+    stop_result = {"ok": True, "skipped": True, "note": "no session to stop"}
+    rc, out, err = 1, "", "phone-py did not run"
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", dir=str(Path.home()), delete=False, encoding="utf-8") as tf:
+            tf.write(code_text)
+            tmp_script = tf.name
+        session, ensure_info = _ensure_phone_session(requested)
+        if session is None:
+            rc, out, err = 1, "", ensure_info.get("error") or "could not ensure a phone Colab session"
+        else:
+            rc, out, err = _phone_colab_run(["exec", "-s", session, "-f", tmp_script], timeout=timeout_sec)
+    except Exception as exc:
+        rc, out, err = 1, "", str(exc)
+    finally:
+        if tmp_script and os.path.exists(tmp_script):
+            try:
+                os.unlink(tmp_script)
+            except Exception:
+                pass
+        if session and _relay_may_stop(session, ensure_info):
+            try:
+                stop_result = _phone_stop_session(session)
+            except Exception as exc:
+                stop_result = {"ok": False, "error": str(exc)[:500]}
+        elif session:
+            stop_result = {"ok": True, "skipped": True, "note": "pre-existing foreign session left running", "session": session}
+    ok = rc == 0 and session is not None
+    envelope = {
+        "ok": ok,
+        "mode": "phone-py",
+        "rc": rc,
+        "stdout": out,
+        "stderr": err,
+        "runtime": requested,
+        "session": session,
+        "relay_stop": stop_result,
+        "relay": {"ensure": ensure_info, "stop": stop_result},
+        "direct_excerpt": (direct_excerpt or "")[-1000:],
+    }
+    if not ok:
+        envelope["error"] = (err or out or f"phone-py rc={rc}")[-1000:]
+    return ok, envelope
+
+
+_run_phone_py = _phone_py_cushion
+
+
+def _py_failure_class(parsed, result_text=""):
+    if isinstance(parsed, dict):
+        job_obj = parsed.get("job") if isinstance(parsed.get("job"), dict) else {}
+        fc = job_obj.get("failure_class") or parsed.get("failure_class")
+        if fc:
+            return fc
+        if parsed.get("ok") is False and _relay_has_egress_symptom(result_text or ""):
+            return "egress_blocked"
+    return None
+
+
+def cmd_py(args):
+    ctl_args = ["py", "--code", args.code]
+    if getattr(args, "timeout", None) is not None:
+        ctl_args += ["--timeout", str(args.timeout)]
+    if getattr(args, "runtime", None):
+        ctl_args += ["--runtime", args.runtime]
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    try:
+        r = exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl " + shlex.join(ctl_args),
+                         timeout=(getattr(args, "timeout", None) or 300) + 120)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        if getattr(args, "no_relay", False):
+            raise SystemExit(f"direct py transport failed and --no-relay set: {e}")
+        ok, envelope = _phone_py_cushion(args, f"direct transport error: {e}")
+        print(json.dumps(envelope, indent=2))
+        sys.exit(0 if ok else (envelope.get("rc") if isinstance(envelope.get("rc"), int) and 0 < envelope.get("rc") <= 255 else 1))
+    result_text = r.get("result", "") or ""
+    exit_code = _exit_code_or_fail(r, "jarvis-ctl py")
+    parsed = None
+    try:
+        parsed = json.loads(result_text)
+    except Exception:
+        parsed = None
+    if exit_code == 0:
+        print(result_text)
+        sys.exit(0)
+    failure_class = _py_failure_class(parsed, result_text)
+    if (not getattr(args, "no_relay", False)
+            and (failure_class in ("egress_blocked", "session_start_failed") or r.get("exitCode") is None)):
+        ok, envelope = _phone_py_cushion(args, result_text)
+        print(json.dumps(envelope, indent=2))
+        sys.exit(0 if ok else (envelope.get("rc") if isinstance(envelope.get("rc"), int) and 0 < envelope.get("rc") <= 255 else 1))
+    print(result_text)
+    sys.exit(exit_code or 1)
+
+
+def parse_colab_balance(usage_text):
+    """Parse remaining Colab balance (CU) from `colab usage` text; None if absent."""
+    if not isinstance(usage_text, str):
+        return None
+    m = re.search(r"balance[:\s]*([0-9]+(?:\.[0-9]+)?)", usage_text, re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except Exception:
+        return None
+
+
+def check_quota_guard():
+    """Opt-in dispatch brake via JARVIS_MIN_BALANCE_CU.
+
+    Unset/empty env -> None (no guard; briefing still shows quota).
+    Set env -> refuse when parsed balance < minimum. Fail-open (None) when
+    balance cannot be parsed; invalid env value refuses with a config error.
+    Returns a refusal string or None.
+    """
+    raw = os.environ.get("JARVIS_MIN_BALANCE_CU")
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        min_balance = float(str(raw).strip())
+    except Exception:
+        return "invalid JARVIS_MIN_BALANCE_CU value: %r" % (raw,)
+    try:
+        info = local_colab_usage_and_sessions()
+    except Exception:
+        return None
+    balance = parse_colab_balance(info.get("usage") if isinstance(info, dict) else None)
+    if balance is None:
+        return None
+    if balance < min_balance:
+        return "quota_below_minimum: balance %s CU < JARVIS_MIN_BALANCE_CU %s" % (balance, min_balance)
+    return None
+
+
+def cmd_dispatch(args):
+    src = Path(args.script).resolve()
+    if not src.is_file():
+        raise SystemExit(f"script not found: {src}")
+    _quota_refusal = check_quota_guard()
+    if _quota_refusal:
+        print(json.dumps({"ok": False, "error": _quota_refusal, "mode": "quota-guard"}, indent=2))
+        sys.exit(1)
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    remote = f"/home/daytona/jarvis/jobs/{src.name}"
+    exec_daytona(proxy, s["id"], "mkdir -p /home/daytona/jarvis/jobs", timeout=20)
+    upload_daytona(proxy, s["id"], str(src), remote)
+    flags = [remote, "--workload", args.workload]
+    if args.job_id:
+        flags += ["--job-id", args.job_id]
+    if args.resume:
+        flags.append("--resume")
+    if args.simulate_drop:
+        flags.append("--simulate-drop")
+
+    def _do_relay(parsed_obj, result_txt, code):
+        ok, envelope = _run_phone_relay(s, proxy, src, remote, args, parsed_obj, result_txt, code)
+        print(json.dumps(envelope, indent=2))
+        sys.exit(0 if ok else 1)
+
+    try:
+        r = exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl dispatch " + shlex.join(flags), timeout=_direct_bound_sec(proxy, s["id"]), retry=False)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        if getattr(args, "no_relay", False):
+            raise SystemExit(f"direct dispatch transport failed and --no-relay set: {e}")
+        _do_relay(None, f"direct transport error: {e}", 1)
+        return
+    result_text = r.get("result", "") or ""
+    parsed = None
+    try:
+        parsed = json.loads(result_text)
+    except Exception:
+        parsed = None
+    raw_exit_code = r.get("exitCode") if isinstance(r, dict) else None
+    exit_code = _exit_code_or_fail(r, "jarvis-ctl dispatch")
+    if raw_exit_code is None:
+        # Missing exitCode is a failure (diagnostic printed above); relay-eligible.
+        if getattr(args, "no_relay", False):
+            print(result_text)
+            sys.exit(1)
+        _do_relay(parsed, result_text, 1)
+        return
+
+    if exit_code == 0 and (parsed is None or not isinstance(parsed, dict) or parsed.get("ok", True)):
+        if isinstance(parsed, dict):
+            job_obj = parsed.get("job") if isinstance(parsed.get("job"), dict) else {}
+            print(json.dumps({
+                "ok": True,
+                "mode": "direct",
+                "job": job_obj,
+                "stdout_tail": (job_obj.get("stdout_tail") or parsed.get("stdout", ""))[-2000:],
+                "stdout": parsed.get("stdout", ""),
+            }, indent=2))
+        else:
+            print(result_text)
+        sys.exit(0)
+
+    if getattr(args, "no_relay", False):
+        print(result_text)
+        sys.exit(exit_code or 1)
+    parsed_failure_class = None
+    if isinstance(parsed, dict):
+        _job0 = parsed.get("job") if isinstance(parsed.get("job"), dict) else {}
+        parsed_failure_class = _job0.get("failure_class") or parsed.get("failure_class")
+    if parsed_failure_class:
+        relay_eligible = parsed_failure_class in ("egress_blocked", "session_start_failed", "auth_required")
+    else:
+        relay_eligible = _relay_has_egress_symptom(result_text)
+    if not relay_eligible:
+        print(result_text)
+        sys.exit(exit_code or 1)
+    _do_relay(parsed, result_text, exit_code)
+
+
+def cmd_backup(args):
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    tag = args.tag or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+
+    # Create a secret-free state+config tarball on Daytona and download it
+    remote_tar = f"/tmp/daytona-jarvis-state-{tag}.tar.gz"
+    cmd = (
+        "tar -czf " + remote_tar + " -C $HOME "
+        "--exclude='*.key' --exclude='keyring.enc' --exclude='*token*' --exclude='*secret*' "
+        "jarvis/config jarvis/state jarvis/bin jarvis/artifacts "
+        ".local/share/hf/model-routing.json "
+        ".config/colab-cli/vault-placeholder.json 2>/dev/null || true"
+    )
+    exec_daytona(proxy, s["id"], cmd, timeout=60)
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        dl = td_path / "daytona_bundle.tar.gz"
+        download_daytona(proxy, s["id"], remote_tar, dl)
+        exec_daytona(proxy, s["id"], f"rm -f {remote_tar}", timeout=20)
+
+        daytona_dir = td_path / "daytona_live"
+        daytona_dir.mkdir()
+        with tarfile.open(dl, "r:gz") as tf:
+            tf.extractall(daytona_dir, filter="data")
+
+        out_tar = BACKUPS_DIR / f"jarvis-backup-{tag}.tar.gz"
+        with tarfile.open(out_tar, "w:gz") as out:
+            for sub in ("README.md", "bin", "daytona", "jobs"):
+                p = REPO_DIR / sub
+                if p.exists():
+                    out.add(p, arcname=f"repo/{sub}")
+            out.add(daytona_dir, arcname="daytona_live")
+            _phone_dir = Path.home() / "jarvis-phone"
+            if _phone_dir.exists():
+                out.add(_phone_dir, arcname="phone/jarvis-phone")
+
+        # Credential-file scan by basename (precise patterns only: a plain
+        # substring scan false-positives on e.g. colab_file_keyring.py source).
+        _secret_basenames = {"keyring.enc", ".keyring.key", "token", "access_token",
+                             "opencode.json", "application_default_credentials.json"}
+        try:
+            with tarfile.open(out_tar, "r:gz") as _scan_tf:
+                _members = _scan_tf.getnames()
+        except Exception:
+            _members = []
+        _secrets_included = any(
+            (m.rsplit("/", 1)[-1] in _secret_basenames) or m.rsplit("/", 1)[-1].endswith(".key")
+            or "secret" in m.rsplit("/", 1)[-1].lower()
+            for m in _members)
+        sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
+        manifest = {
+            "tag": tag,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "archive": out_tar.name,
+            "sha256": sha,
+            "bytes": out_tar.stat().st_size,
+            "secrets_included": _secrets_included,
+        }
+        if _secrets_included:
+            # Quarantine: never promote a secret-bearing archive to LATEST.
+            _quarantined = out_tar.with_name(out_tar.name + ".QUARANTINED")
+            out_tar.rename(_quarantined)
+            manifest["quarantined"] = True
+            manifest["archive"] = _quarantined.name
+            (BACKUPS_DIR / f"jarvis-backup-{tag}.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            print(json.dumps(manifest, indent=2))
+            raise SystemExit(1)
+        (BACKUPS_DIR / f"jarvis-backup-{tag}.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (BACKUPS_DIR / "LATEST").write_text(out_tar.name + "\n")
+        print(json.dumps(manifest, indent=2))
+
+
+def cmd_restore(args):
+    target = args.backup
+    if target == "latest":
+        latest_ptr = BACKUPS_DIR / "LATEST"
+        if not latest_ptr.is_file():
+            raise SystemExit("No LATEST backup found; run `jarvis-cloud backup` first.")
+        archive = BACKUPS_DIR / latest_ptr.read_text().strip()
+    else:
+        archive = Path(target)
+    if not archive.is_file():
+        raise SystemExit(f"Backup archive not found: {archive}")
+    _mname = archive.name[:-7] + ".manifest.json" if archive.name.endswith(".tar.gz") else archive.name + ".manifest.json"
+    _mpath = archive.parent / _mname
+    _force_restore = getattr(args, "force_restore", False)
+    try:
+        _under_backups = archive.resolve().is_relative_to(BACKUPS_DIR.resolve())
+    except Exception:
+        _under_backups = False
+    if _mpath.is_file():
+        _manifest_data = None
+        _manifest_error = None
+        try:
+            _manifest_data = json.loads(_mpath.read_text(encoding="utf-8"))
+            if not isinstance(_manifest_data, dict):
+                _manifest_error = "manifest is not a JSON object"
+        except Exception as _me:
+            _manifest_error = str(_me)
+        if _manifest_error is not None:
+            if _under_backups and not _force_restore:
+                raise SystemExit(f"restore refused: corrupt/unparseable manifest {_mpath} ({_manifest_error}); use --force-restore to bypass")
+        elif not _force_restore:
+            _expected_sha = _manifest_data.get("sha256")
+            if _expected_sha:
+                _actual_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+                if _actual_sha != _expected_sha:
+                    raise SystemExit(f"restore refused: sha256 mismatch for {archive} (expected {_expected_sha} from {_mpath}, got {_actual_sha})")
+            elif _under_backups:
+                raise SystemExit(f"restore refused: manifest {_mpath} has no sha256; use --force-restore to bypass")
+    elif _under_backups and not _force_restore:
+        raise SystemExit(f"restore refused: missing manifest {_mpath} for backup under {BACKUPS_DIR}; use --force-restore to bypass")
+
+    s, proxy, _ = find_or_create_daytona(create_if_missing=True)
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        with tarfile.open(archive, "r:gz") as tf:
+            tf.extractall(td_path, filter="data")
+
+        # Pre-staging rewrite: restored running/queued/preflight jobs are
+        # orphans (no live process/session backs them) -> failed/restored_orphaned.
+        _restore_jobs_dir = td_path / "daytona_live/jarvis/state/jobs"
+        if _restore_jobs_dir.is_dir():
+            for _jf in sorted(_restore_jobs_dir.glob("*.json")):
+                try:
+                    _jdata = json.loads(_jf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(_jdata, dict) and _jdata.get("status") in ("running", "queued", "preflight"):
+                    _jdata["status"] = "failed"
+                    _jdata["error"] = "restored_orphaned"
+                    _jdata["failure_class"] = "restored_orphaned"
+                    _jdata["restored_orphaned"] = True
+                    _jdata["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    _jdata["updated_epoch"] = int(time.time())
+                    _jdata["finished_at"] = _jdata["updated_at"]
+                    _jdata["finished_epoch"] = _jdata["updated_epoch"]
+                    _jf.write_text(json.dumps(_jdata, indent=2) + "\n", encoding="utf-8")
+
+        stage_tar = td_path / "stage.tar.gz"
+        with tarfile.open(stage_tar, "w:gz") as st:
+            repo_daytona = td_path / "repo/daytona"
+            for item in repo_daytona.iterdir():
+                st.add(item, arcname=item.name)
+            live_state = td_path / "daytona_live/jarvis/state"
+            if live_state.exists():
+                def _stage_filter(ti):
+                    if ti.name in ("restore_state/heartbeat.json", "restore_state/watchdog.pid", "restore_state/colab_snapshot.json"):
+                        return None
+                    return ti
+                st.add(live_state, arcname="restore_state", filter=_stage_filter)
+
+        exec_daytona(proxy, s["id"], "rm -rf ~/jarvis_bundle && mkdir -p ~/jarvis_bundle", timeout=20)
+        upload_daytona(proxy, s["id"], str(stage_tar), "/home/daytona/jarvis_bundle/stage.tar.gz")
+        r = exec_daytona(
+            proxy, s["id"],
+            "cd ~/jarvis_bundle && tar -xzf stage.tar.gz && bash setup-daytona.sh ~/jarvis_bundle",
+            timeout=180,
+        )
+        print(r.get("result", ""))
+        sys.exit(_exit_code_or_fail(r, "restore setup"))
+
+
+def cmd_fetch(args):
+    jid = str(args.job_id)
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", jid) or ".." in jid:
+        raise SystemExit(f"invalid job id: {jid!r}")
+    remote_raw = str(args.remote)
+    prefix = f"/home/daytona/jarvis/artifacts/{jid}/"
+    if ".." in remote_raw.split("/"):
+        raise SystemExit(f"fetch remote path must not contain '..' segment: {remote_raw!r}")
+    remote = posixpath.normpath(remote_raw)
+    if ".." in remote.split("/") or not remote.startswith(prefix):
+        raise SystemExit(f"fetch remote path must start with {prefix}: {remote_raw!r}")
+    local = Path(args.local)
+    if str(local.parent) not in ("", "."):
+        local.parent.mkdir(parents=True, exist_ok=True)
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    download_daytona(proxy, s["id"], remote, local)
+    size = local.stat().st_size if local.exists() else None
+    print(json.dumps({"ok": True, "job_id": jid, "remote": remote, "local": str(local), "size": size}, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="jarvis-cloud")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_st = sub.add_parser("status")
+    sp_st.add_argument("--json", action="store_true")
+
+    sp_start = sub.add_parser("start")
+    sp_start.add_argument("--runtime", default="cpu")
+    sp_start.add_argument("--session", default="jarvis-colab")
+
+    sp_stop = sub.add_parser("stop")
+    sp_stop.add_argument("--session", default=None)
+    sp_stop.add_argument("--reason", default=None)
+
+    sp_disp = sub.add_parser("dispatch")
+    sp_disp.add_argument("script")
+    sp_disp.add_argument("--workload", default="auto")
+    sp_disp.add_argument("--job-id", default=None)
+    sp_disp.add_argument("--resume", action="store_true")
+    sp_disp.add_argument("--simulate-drop", action="store_true")
+    sp_disp.add_argument("--no-relay", action="store_true", help="do not fall back to phone relay when direct Daytona->Colab dispatch fails on egress")
+
+    sp_hl = sub.add_parser("health")
+    sp_hl.add_argument("--live", action="store_true")
+
+    sub.add_parser("keepalive")
+    sub.add_parser("recover")
+
+    sp_al = sub.add_parser("alerts")
+    sp_al.add_argument("--tail", type=int, default=20)
+
+    sp_hz = sub.add_parser("healthz")
+    sp_hz.add_argument("--json", action="store_true")
+
+    sp_doc = sub.add_parser("doctor")
+    sp_doc.add_argument("--json", action="store_true")
+
+    sp_briefing = sub.add_parser("briefing", help="summarize doctor, healthz and status as one briefing")
+    sp_briefing.add_argument("--json", action="store_true", help="print briefing summary as JSON")
+
+    sp_version = sub.add_parser("version", help="compare local jarvis-ctl version with live Daytona version")
+    sp_version.add_argument("--json", action="store_true")
+
+    sp_artex = sub.add_parser("artex", help="probe ARTEX /api/ready endpoint")
+    sp_artex.add_argument("--base-url", dest="base_url", default=None)
+    sp_artex.add_argument("--json", action="store_true")
+
+    sp_prune = sub.add_parser("prune", help="forward prune to jarvis-ctl")
+    sp_prune.add_argument("--days", type=int, default=None)
+    sp_prune.add_argument("--apply", action="store_true")
+    sp_prune.add_argument("--json", action="store_true")
+
+    sp_hb = sub.add_parser("heartbeat")
+    hb_group = sp_hb.add_mutually_exclusive_group()
+    hb_group.add_argument("--touch", action="store_true")
+    hb_group.add_argument("--check", action="store_true")
+    sp_hb.add_argument("--json", action="store_true")
+
+    sp_lessons = sub.add_parser("lessons")
+    lessons_sub = sp_lessons.add_subparsers(dest="lessons_cmd", required=True)
+    sp_lesson_list = lessons_sub.add_parser("list")
+    sp_lesson_list.add_argument("--tail", type=int, default=None)
+    sp_lesson_list.add_argument("--json", action="store_true")
+    sp_lesson_add = lessons_sub.add_parser("add")
+    sp_lesson_add.add_argument("--kind", required=True)
+    sp_lesson_add.add_argument("--text", required=True)
+    sp_lesson_add.add_argument("--job", default=None)
+    sp_lesson_add.add_argument("--json", action="store_true")
+    sp_lesson_suggest = lessons_sub.add_parser("suggest")
+    sp_lesson_suggest.add_argument("--for", "--query", dest="for_query", required=True)
+    sp_lesson_suggest.add_argument("--limit", type=int, default=None)
+    sp_lesson_suggest.add_argument("--json", action="store_true")
+
+    sp_drill = sub.add_parser("drill")
+    sp_drill.add_argument("--offline", action="store_true")
+    sp_drill.add_argument("--json", action="store_true")
+
+    sp_jobs = sub.add_parser("jobs")
+    jobs_sub = sp_jobs.add_subparsers(dest="jobs_cmd", required=True)
+    sp_jobs_list = jobs_sub.add_parser("list")
+    sp_jobs_list.add_argument("--status", default=None)
+    sp_jobs_list.add_argument("--limit", type=int, default=None)
+    sp_jobs_list.add_argument("--offset", type=int, default=None)
+    sp_jobs_list.add_argument("--json", action="store_true")
+    sp_jobs_show = jobs_sub.add_parser("show")
+    sp_jobs_show.add_argument("job_id")
+    sp_jobs_show.add_argument("--json", action="store_true")
+    sp_jobs_log = jobs_sub.add_parser("log")
+    sp_jobs_log.add_argument("job_id")
+    sp_jobs_log.add_argument("--lines", type=int, default=None)
+    sp_jobs_log.add_argument("--max-bytes", type=int, default=None)
+    sp_jobs_log.add_argument("--json", action="store_true")
+
+    sp_py = sub.add_parser("py")
+    sp_py.add_argument("--code", required=True)
+    sp_py.add_argument("--timeout", type=int, default=None)
+    sp_py.add_argument("--runtime", default=None, help="Colab runtime for the one-shot py session (forwarded to ctl py; default cpu)")
+    sp_py.add_argument("--no-relay", action="store_true", help="do not fall back to the phone-py cushion when direct py fails on egress/session start")
+
+    sp_fetch = sub.add_parser("fetch")
+    sp_fetch.add_argument("job_id")
+    sp_fetch.add_argument("remote")
+    sp_fetch.add_argument("local")
+
+    sp_exec = sub.add_parser("exec", help="run a command on jarvis-host (ops escape hatch)")
+    sp_exec.add_argument("command", nargs=argparse.REMAINDER, metavar="command...")
+
+    sp_bk = sub.add_parser("backup")
+    sp_bk.add_argument("tag", nargs="?", default=None)
+
+    sp_rs = sub.add_parser("restore")
+    sp_rs.add_argument("backup", nargs="?", default="latest")
+    sp_rs.add_argument("--force-restore", action="store_true", help="bypass fail-closed manifest verification for backups under the backups dir")
+
+    args = p.parse_args()
+    if args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "start":
+        cmd_simple_ctl(["start", "--session", args.session, "--runtime", args.runtime], timeout=120)
+    elif args.cmd == "stop":
+        _stop_args = ["stop"]
+        if getattr(args, "session", None):
+            _stop_args += ["--session", args.session]
+        if getattr(args, "reason", None):
+            _stop_args += ["--reason", args.reason]
+        cmd_simple_ctl(_stop_args, timeout=60)
+    elif args.cmd == "dispatch":
+        cmd_dispatch(args)
+    elif args.cmd == "health":
+        cmd_simple_ctl(["health", *(["--live"] if args.live else [])], timeout=120)
+    elif args.cmd == "keepalive":
+        s, proxy, ms = find_or_create_daytona(create_if_missing=False)
+        r = exec_daytona(proxy, s["id"], "PATH=$HOME/.local/bin:$PATH jarvis-ctl watchdog --once", timeout=60, retry=False)
+        print(f"Daytona {s['name']} state={s['state']} ({ms}ms)")
+        print(r.get("result", ""))
+        sys.exit(_exit_code_or_fail(r, "jarvis-ctl watchdog --once"))
+    elif args.cmd == "recover":
+        cmd_simple_ctl(["recover"], timeout=120)
+    elif args.cmd == "alerts":
+        cmd_simple_ctl(["alerts", "--tail", str(args.tail)], timeout=30)
+    elif args.cmd == "healthz":
+        cmd_simple_ctl(["healthz", *(["--json"] if args.json else [])], timeout=60)
+    elif args.cmd == "doctor":
+        cmd_simple_ctl(["doctor", *(["--json"] if args.json else [])], timeout=60)
+    elif args.cmd == "briefing":
+        cmd_briefing(args)
+    elif args.cmd == "version":
+        cmd_version(args)
+    elif args.cmd == "artex":
+        cmd_artex(args)
+    elif args.cmd == "prune":
+        cmd_prune(args)
+    elif args.cmd == "heartbeat":
+        ctl_args = ["heartbeat"]
+        if args.touch:
+            ctl_args.append("--touch")
+        elif args.check:
+            ctl_args.append("--check")
+        if args.json:
+            ctl_args.append("--json")
+        cmd_simple_ctl(ctl_args, timeout=60)
+    elif args.cmd == "lessons":
+        if args.lessons_cmd == "list":
+            ctl_args = ["lessons", "list"]
+            if args.tail is not None:
+                ctl_args += ["--tail", str(args.tail)]
+            if args.json:
+                ctl_args.append("--json")
+        elif args.lessons_cmd == "add":
+            ctl_args = ["lessons", "add", "--kind", args.kind, "--text", args.text]
+            if args.job:
+                ctl_args += ["--job", args.job]
+            if getattr(args, "json", False):
+                ctl_args.append("--json")
+        elif args.lessons_cmd == "suggest":
+            ctl_args = ["lessons", "suggest", "--for", args.for_query]
+            if args.limit is not None:
+                ctl_args += ["--limit", str(args.limit)]
+            if args.json:
+                ctl_args.append("--json")
+        cmd_simple_ctl(ctl_args, timeout=30)
+    elif args.cmd == "drill":
+        _drill_args = ["drill"]
+        if args.offline:
+            _drill_args.append("--offline")
+        if getattr(args, "json", False):
+            _drill_args.append("--json")
+        cmd_simple_ctl(_drill_args, timeout=180)
+    elif args.cmd == "jobs":
+        if args.jobs_cmd == "list":
+            ctl_args = ["jobs", "list"]
+            if args.status is not None:
+                ctl_args += ["--status", args.status]
+            if getattr(args, "limit", None) is not None:
+                ctl_args += ["--limit", str(args.limit)]
+            if getattr(args, "offset", None) is not None:
+                ctl_args += ["--offset", str(args.offset)]
+            if args.json:
+                ctl_args.append("--json")
+        elif args.jobs_cmd == "show":
+            ctl_args = ["jobs", "show", args.job_id]
+            if args.json:
+                ctl_args.append("--json")
+        elif args.jobs_cmd == "log":
+            ctl_args = ["jobs", "log", args.job_id]
+            if args.lines is not None:
+                ctl_args += ["--lines", str(args.lines)]
+            if getattr(args, "max_bytes", None) is not None:
+                ctl_args += ["--max-bytes", str(args.max_bytes)]
+            if args.json:
+                ctl_args.append("--json")
+        else:
+            ctl_args = ["jobs", args.jobs_cmd]
+        cmd_simple_ctl(ctl_args, timeout=60)
+    elif args.cmd == "py":
+        cmd_py(args)
+    elif args.cmd == "fetch":
+        cmd_fetch(args)
+    elif args.cmd == "exec":
+        cmd_exec(args)
+    elif args.cmd == "backup":
+        cmd_backup(args)
+    elif args.cmd == "restore":
+        cmd_restore(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# colab-safe — tunnel-aware Colab CLI wrapper for jarvis-host (Daytona).
+# Daytona Tier-1 egress resets colab.research.google.com / *.r.colab.dev /
+# *.colab.googleusercontent.com, so tunnel traffic goes through the phone
+# WebSocket relay: local CONNECT proxy 127.0.0.1:18081 (relay_daemon.py in
+# ~/.colab-relay, auto-started here when down) -> phone agent -> Colab hosts.
+# Public-API hosts (*.googleapis.com) stay direct via NO_PROXY.
+# See COLAB-RELAY.md. ADC auth is injected when the ADC file exists and the
+# caller did not pass --auth explicitly.
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+export PYTHON_KEYRING_BACKEND="colab_file_keyring.LocalFileKeyring"
+
+ADC_FILE="$HOME/.config/gcloud/application_default_credentials.json"
+if [ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "$ADC_FILE" ]; then
+  export GOOGLE_APPLICATION_CREDENTIALS="$ADC_FILE"
+fi
+
+# Ensure the relay CONNECT proxy is listening; auto-start the daemon if down.
+if ! ss -ltn 2>/dev/null | grep -q ':18081 '; then
+  if [ -x "$HOME/.colab-relay/run.sh" ]; then
+    bash "$HOME/.colab-relay/run.sh" >/dev/null 2>&1 || true
+  fi
+fi
+if ss -ltn 2>/dev/null | grep -q ':18081 '; then
+  export HTTPS_PROXY="http://127.0.0.1:18081"
+  export https_proxy="http://127.0.0.1:18081"
+  export HTTP_PROXY="http://127.0.0.1:18081"
+  export http_proxy="http://127.0.0.1:18081"
+  export NO_PROXY="127.0.0.1,localhost,colaboratory.googleapis.com,colab.pa.googleapis.com,googleapis.com"
+  export no_proxy="$NO_PROXY"
+fi
+
+# Tunnel listing/assign (not the list-only public API).
+export COLAB_CLI_PUBLIC_API=0
+export REQUEST_TIMEOUT="${REQUEST_TIMEOUT:-60}"
+
+REAL_COLAB="$HOME/.local/bin/colab"
+if [ ! -x "$REAL_COLAB" ]; then
+  echo "colab-safe: $REAL_COLAB not found" >&2
+  exit 1
+fi
+
+# ADC injection: --auth is a GLOBAL option and must precede the subcommand
+# (appending after e.g. `sessions` errors with "No such option: --auth").
+if [ -f "$ADC_FILE" ]; then
+  case " $* " in
+    *" --auth="*|*" --auth "*) exec "$REAL_COLAB" "$@" ;;
+    *) exec "$REAL_COLAB" --auth=adc "$@" ;;
+  esac
+fi
+
+exec "$REAL_COLAB" "$@"

@@ -1,0 +1,110 @@
+{
+  "policy": "Agent Vault placeholders/substitution ONLY. Never write real tokens, keys, or keyring secrets to Daytona disk or logs. Never rotate keys.",
+  "daytona_vault_status": {
+    "agent_vault_binary": "/home/daytona/.local/bin/agent-vault (0.40.2 linux/amd64)",
+    "credentials_present_on_phone_vault": [
+      "DAYTONA_API_KEY",
+      "KAGGLE_API_TOKEN",
+      "TEST_KEY",
+      "TOKENROUTER_API_KEY",
+      "XKIRO_API_KEY"
+    ]
+  },
+  "daytona_api_placeholders": {
+    "daytona": {
+      "path": "~/.config/daytona/key",
+      "placeholder": "agent-vault:DAYTONA_API_KEY",
+      "status": "migrated_on_phone_vault",
+      "note": "Phone controls Daytona via Agent Vault MITM proxy (127.0.0.1:14322). Daytona does not need its own Daytona API key unless self-managing."
+    },
+    "colab": {
+      "path": "~/.config/colab-cli/vault-placeholder.json",
+      "placeholder": "agent-vault:COLAB_OAUTH_OR_ADC",
+      "status": "blocked_needs_user_consent_on_daytona",
+      "note": "Phone keyring (~/.config/colab-cli/keyring.enc + .keyring.key) intentionally NOT copied to Daytona. Run one-time `colab whoami` (remote OAuth2 code) or `gcloud auth application-default login` inside jarvis-host, or seed Daytona Agent Vault."
+    },
+    "kaggle": {
+      "path": "~/.kaggle/access_token",
+      "placeholder": "agent-vault:KAGGLE_API_TOKEN",
+      "status": "blocked_needs_daytona_vault_entry",
+      "note": "KAGGLE_API_TOKEN is in phone Agent Vault; not copied to Daytona disk. Seed Daytona Agent Vault if Daytona needs direct Kaggle API calls."
+    }
+  },
+  "ai_providers": {
+    "opencode_free": {
+      "status": "working_natively_on_daytona",
+      "auth": "none_required_for_free_catalog",
+      "models": [
+        "opencode/muse-ember-1.1-free",
+        "opencode/mimo-v2.6-flash-free",
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/subq-savant-1.4-free",
+        "opencode/hy4-flash-free",
+        "opencode/nemotron-3.5-super-vl-free"
+      ]
+    },
+    "bansos": {
+      "baseURL": "https://bansos.gratis/v1",
+      "placeholder": "{env:BANSOS_API_KEY}",
+      "status": "blocked_needs_vault_entry",
+      "note": "Phone secret lives in ~/.config/opencode/secrets/bansos-api-key; not copied to Daytona."
+    },
+    "malibu": {
+      "baseURL": "https://api.malibu.tech/v1",
+      "placeholder": "{env:MALIBU_API_KEY}",
+      "status": "blocked_needs_vault_entry",
+      "note": "Phone secret lives in ~/.config/opencode/secrets/malibu-api-key; not copied to Daytona."
+    },
+    "xkiro": {
+      "baseURL": "https://api.xkiro.com/v1",
+      "placeholder": "{env:XKIRO_API_KEY}",
+      "status": "blocked_needs_vault_entry_and_upstream_521",
+      "note": "XKIRO_API_KEY is in phone Agent Vault; additionally api.xkiro.com chat completions return HTTP 521 provider-side."
+    },
+    "tokenrouter": {
+      "baseURL": "http://127.0.0.1:8788/v1",
+      "placeholder": "{env:TOKENROUTER_API_KEY}",
+      "status": "blocked_phone_localhost_only",
+      "note": "Local Node proxy on phone (127.0.0.1:8788); unreachable from Daytona cloud without tunnel + vault entry."
+    },
+    "fortytwo": {
+      "baseURL": "http://127.0.0.1:8789/v1",
+      "placeholder": "{env:FORTYTWO_API_KEY}",
+      "status": "blocked_phone_localhost_only",
+      "note": "Local proxy on phone (127.0.0.1:8789); unreachable from Daytona cloud without tunnel + vault entry."
+    },
+    "openrouter": {
+      "baseURL": "https://openrouter.ai/api/v1",
+      "placeholder": "{env:OPENROUTER_API_KEY}",
+      "status": "blocked_needs_vault_entry",
+      "note": "Used by openrouter/nvidia/nemotron-3.5-lightning:free; needs OPENROUTER_API_KEY in Daytona Agent Vault."
+    }
+  },
+  "mcp_servers": {
+    "public_remote_enabled": [
+      {"name": "context7", "url": "https://mcp.context7.com/mcp"},
+      {"name": "figma", "url": "https://mcp.figma.com/mcp"}
+    ],
+    "phone_local_disabled_on_daytona": [
+      "android_automation_mcp",
+      "browser_mcp",
+      "custom_plugin_developer_mcp",
+      "extension_2d-video-editing-studio",
+      "extension_blender-forge",
+      "extension_deepx-google-flow",
+      "extension_facebook-automation",
+      "extension_meta-suite-automation",
+      "extension_youtube-automation",
+      "google_flow_mcp",
+      "jarvis_mcp",
+      "language_mcp",
+      "mini_app_developer_mcp",
+      "network_mcp",
+      "notes_mcp",
+      "pet_mcp",
+      "rea",
+      "terminal_mcp",
+      "theme_mcp"
+    ]
+  }
+}

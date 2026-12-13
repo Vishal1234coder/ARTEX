@@ -1,0 +1,3127 @@
+#!/usr/bin/env python3
+"""jarvis-ctl - Lightweight Jarvis control-plane daemon & CLI on Daytona.
+
+All heavy compute, high-RAM, and internet-heavy workloads are dispatched to
+Google Colab. Daytona stays lightweight and always-on as the control host.
+"""
+import argparse
+import ast
+import calendar
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    import fcntl
+except Exception:  # pragma: no cover - non-POSIX fallback (no-lock)
+    fcntl = None
+
+BASE_DIR = Path(os.environ.get("JARVIS_HOME", Path.home() / "jarvis"))
+STATE_DIR = BASE_DIR / "state"
+JOBS_DIR = STATE_DIR / "jobs"
+LOGS_DIR = BASE_DIR / "logs"
+CONFIG_PATH = STATE_DIR / "config.json"
+SNAPSHOT_PATH = STATE_DIR / "colab_snapshot.json"
+ALERTS_PATH = STATE_DIR / "alerts.jsonl"
+WATCHDOG_PID_PATH = STATE_DIR / "watchdog.pid"
+HEARTBEAT_PATH = STATE_DIR / "heartbeat.json"
+LESSONS_PATH = STATE_DIR / "lessons.jsonl"
+PY_JOURNAL_PATH = STATE_DIR / "py-journal.jsonl"
+
+COLAB_BIN = os.environ.get("JARVIS_COLAB_BIN", str(Path.home() / ".local/bin/colab-safe"))
+
+CTL_VERSION = "2.3.0"
+
+_WATCHDOG_LOCK_FD = None
+_RESUME_INFLIGHT = set()
+
+DEFAULT_CONFIG = {
+    "daytona_sandbox_name": "jarvis-host",
+    "daytona_snapshot": "daytona-small",
+    "colab_session_name": "jarvis-colab",
+    "colab_idle_stop_sec": 300,
+    "watchdog_interval_sec": 60,
+    "max_dispatch_retries": 3,
+    "job_exec_timeout_sec": 1800,
+    "retry_backoff_sec": [2, 5, 10],
+    "recovery_budget_per_hour": 5,
+    "fallback_chain": {
+        "a100": ["a100", "l4", "t4", "cpu"],
+        "l4": ["l4", "t4", "cpu"],
+        "t4": ["t4", "cpu"],
+        "gpu": ["t4", "cpu"],
+        "high-mem": ["high-mem", "cpu"],
+        "cpu": ["cpu"],
+    },
+    "never_auto_stop_daytona": True,
+    "alert_webhook_env": "JARVIS_ALERT_WEBHOOK_URL",
+    "heartbeat_stale_sec": 180,
+    "stuck_job_sec": 3600,
+    "deadman_ping_env": "JARVIS_DEADMAN_PING_URL",
+    "min_disk_free_gb": 0.25,
+    "max_artifacts_per_job": 20,
+    "max_artifact_total_mb": 200,
+}
+
+RUNTIME_FLAGS = {
+    "cpu": [],
+    "high-mem": ["--high-mem"],
+    "t4": ["--gpu", "T4"],
+    "l4": ["--gpu", "L4"],
+    "a100": ["--gpu", "A100"],
+    "tpu": ["--tpu", "v5e1"],
+}
+
+
+def now_iso():
+    """Return UTC ISO-8601 timestamp."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def ensure_dirs():
+    """Create state and log directories idempotently."""
+    for d in (BASE_DIR, STATE_DIR, JOBS_DIR, LOGS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def read_json(path, default=None):
+    """Read JSON file if present, returning default otherwise."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default if default is not None else {}
+    except Exception:
+        return default if default is not None else {}
+
+
+def write_json_atomic(path, data):
+    """Atomically write JSON with 0600 permissions."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=False)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def load_config():
+    """Load merged runtime configuration, validating/coercing known keys.
+
+    Validation notes go to cfg["_config_errors"]; bad int/float/bool values
+    fall back to defaults, fallback_chain must be a dict of nonempty lists,
+    and numeric bounds are clamped (heartbeat 10..3600, idle 0..86400,
+    exec 30..86400, stuck 60..604800, retries 1..10, budget 1..1000,
+    watchdog 10..3600). Unknown file keys and bad retry_backoff_sec /
+    colab_session_name / min_disk_free_gb values record _config_errors.
+    """
+    ensure_dirs()
+    cfg = dict(DEFAULT_CONFIG)
+    file_cfg = read_json(CONFIG_PATH, {})
+    if isinstance(file_cfg, dict):
+        cfg.update(file_cfg)
+    errors = []
+    if isinstance(file_cfg, dict):
+        for _key in file_cfg:
+            # default_runtime was removed in round 4 (dead key); tolerate it
+            # silently in legacy live configs instead of degrading doctor.
+            if _key not in DEFAULT_CONFIG and _key not in ("default_runtime",):
+                errors.append("unknown config key: %r" % (_key,))
+    int_keys = (
+        "colab_idle_stop_sec", "watchdog_interval_sec", "max_dispatch_retries",
+        "job_exec_timeout_sec", "heartbeat_stale_sec", "stuck_job_sec",
+        "recovery_budget_per_hour", "max_artifacts_per_job",
+        "max_artifact_total_mb",
+    )
+    clamps = {
+        "colab_idle_stop_sec": 0, "watchdog_interval_sec": 10,
+        "max_dispatch_retries": 1, "job_exec_timeout_sec": 30,
+        "heartbeat_stale_sec": 10, "stuck_job_sec": 60,
+        "recovery_budget_per_hour": 1,
+        "max_artifacts_per_job": 1, "max_artifact_total_mb": 1,
+    }
+    upper_clamps = {
+        "heartbeat_stale_sec": 3600, "colab_idle_stop_sec": 86400,
+        "job_exec_timeout_sec": 86400, "stuck_job_sec": 604800,
+        "max_dispatch_retries": 10, "recovery_budget_per_hour": 1000,
+        "watchdog_interval_sec": 3600,
+    }
+    for key in int_keys:
+        if key not in cfg:
+            continue
+        value = cfg[key]
+        default = DEFAULT_CONFIG[key]
+        if isinstance(value, bool):
+            errors.append("%s: invalid int %r; using default %r" % (key, value, default))
+            cfg[key] = default
+            continue
+        try:
+            ivalue = int(value)
+        except Exception:
+            errors.append("%s: invalid int %r; using default %r" % (key, value, default))
+            cfg[key] = default
+            continue
+        if ivalue < clamps[key]:
+            ivalue = clamps[key]
+        if key in upper_clamps and ivalue > upper_clamps[key]:
+            ivalue = upper_clamps[key]
+        cfg[key] = ivalue
+    if "retry_backoff_sec" in cfg:
+        _backoff = cfg.get("retry_backoff_sec")
+        _backoff_ok = (
+            isinstance(_backoff, (list, tuple))
+            and 1 <= len(_backoff) <= 10
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                    and 0 <= float(x) <= 600 for x in _backoff)
+        )
+        if not _backoff_ok:
+            errors.append("retry_backoff_sec: must be a list of 1..10 numbers in 0..600; using default")
+            cfg["retry_backoff_sec"] = list(DEFAULT_CONFIG["retry_backoff_sec"])
+        else:
+            cfg["retry_backoff_sec"] = list(_backoff)
+    if "colab_session_name" in cfg:
+        _sname = cfg.get("colab_session_name")
+        if not isinstance(_sname, str) or not _sname.strip():
+            errors.append("colab_session_name: must be a non-empty string; using default %r" % (DEFAULT_CONFIG["colab_session_name"],))
+            cfg["colab_session_name"] = DEFAULT_CONFIG["colab_session_name"]
+        else:
+            cfg["colab_session_name"] = _sname.strip()
+    if "min_disk_free_gb" in cfg:
+        value = cfg["min_disk_free_gb"]
+        default = DEFAULT_CONFIG["min_disk_free_gb"]
+        if isinstance(value, bool):
+            errors.append("min_disk_free_gb: invalid float %r; using default %r" % (value, default))
+            cfg["min_disk_free_gb"] = default
+        else:
+            try:
+                fvalue = float(value)
+            except Exception:
+                errors.append("min_disk_free_gb: invalid float %r; using default %r" % (value, default))
+                fvalue = float(default)
+                cfg["min_disk_free_gb"] = fvalue
+            else:
+                if fvalue < 0 or fvalue > 100:
+                    errors.append("min_disk_free_gb: out of range [0,100] %r; using default %r" % (value, default))
+                    cfg["min_disk_free_gb"] = float(default)
+                else:
+                    cfg["min_disk_free_gb"] = fvalue
+    if "never_auto_stop_daytona" in cfg and not isinstance(cfg["never_auto_stop_daytona"], bool):
+        errors.append("never_auto_stop_daytona: invalid bool %r; using default True" % (cfg["never_auto_stop_daytona"],))
+        cfg["never_auto_stop_daytona"] = True
+    chain = cfg.get("fallback_chain")
+    chain_ok = (
+        isinstance(chain, dict) and bool(chain)
+        and all(isinstance(k, str) and k for k in chain.keys())
+        and all(isinstance(v, (list, tuple)) and len(v) > 0
+                and all(isinstance(i, str) and i for i in v) for v in chain.values())
+    )
+    if not chain_ok:
+        errors.append("fallback_chain: must be a dict of nonempty lists; using default")
+        cfg["fallback_chain"] = {k: list(v) for k, v in DEFAULT_CONFIG["fallback_chain"].items()}
+    else:
+        cfg["fallback_chain"] = {k: list(v) for k, v in chain.items()}
+    cfg["_config_errors"] = errors
+    return cfg
+
+
+def parse_iso_epoch(s):
+    """Parse YYYY-MM-DDTHH:MM:SSZ (UTC) to epoch seconds, or None."""
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        return calendar.timegm(time.strptime(s.strip(), "%Y-%m-%dT%H:%M:%SZ"))
+    except Exception:
+        return None
+
+
+def heartbeat_age(now_epoch, hb_epoch):
+    """Age in seconds, or None if hb_epoch is falsy/unparseable."""
+    if not hb_epoch:
+        return None
+    try:
+        return int(now_epoch) - int(hb_epoch)
+    except Exception:
+        parsed = parse_iso_epoch(hb_epoch) if isinstance(hb_epoch, str) else None
+        if parsed is None:
+            return None
+        try:
+            return int(now_epoch) - parsed
+        except Exception:
+            return None
+
+
+def is_heartbeat_stale(age_sec, threshold_sec):
+    """True if age is None or exceeds threshold."""
+    if age_sec is None:
+        return True
+    try:
+        return int(age_sec) > int(threshold_sec)
+    except Exception:
+        return True
+
+
+def find_stuck_jobs(jobs, now_epoch, threshold_sec):
+    """Return copies of running/queued/preflight jobs older than threshold."""
+    try:
+        now = int(now_epoch)
+    except Exception:
+        return []
+    try:
+        threshold = int(threshold_sec)
+    except Exception:
+        return []
+    if isinstance(jobs, dict):
+        jobs = list(jobs.values())
+    stuck = []
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        if job.get("status") not in ("running", "queued", "preflight"):
+            continue
+        epoch = None
+        updated_epoch = job.get("updated_epoch")
+        if updated_epoch:
+            try:
+                epoch = int(updated_epoch)
+            except Exception:
+                epoch = None
+        if epoch is None:
+            epoch = parse_iso_epoch(job.get("updated_at"))
+        if epoch is None:
+            continue
+        age_sec = now - epoch
+        if age_sec > threshold:
+            copied = dict(job)
+            copied["age_sec"] = age_sec
+            stuck.append(copied)
+    return stuck
+
+
+def lesson_key(kind, text):
+    """SHA256 hex of kind + whitespace-collapsed, lowercased text."""
+    normalized = " ".join(str(text or "").strip().lower().split())
+    kind_normalized = " ".join(str(kind or "").strip().lower().split())
+    payload = f"{kind_normalized}\n{normalized}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def merge_lesson(records, new_record):
+    """Purely merge new_record into records by lesson_key (dedup, count+1)."""
+    original = list(records or [])
+    if not isinstance(new_record, dict):
+        return [dict(r) if isinstance(r, dict) else r for r in original], False
+    new_copy = dict(new_record)
+    key = new_copy.get("key") or lesson_key(new_copy.get("kind", ""), new_copy.get("text", ""))
+    new_copy["key"] = key
+    result = [dict(r) if isinstance(r, dict) else r for r in original]
+    for idx, existing in enumerate(original):
+        if not isinstance(existing, dict):
+            continue
+        existing_key = existing.get("key") or lesson_key(existing.get("kind", ""), existing.get("text", ""))
+        if existing_key != key:
+            continue
+        merged = dict(existing)
+        merged["key"] = key
+        try:
+            merged["count"] = int(existing.get("count", 1)) + 1
+        except Exception:
+            merged["count"] = 2
+        for field in ("ts", "epoch", "job_id"):
+            if field in new_copy and new_copy[field] is not None:
+                merged[field] = new_copy[field]
+        result[idx] = merged
+        return result, True
+    if new_copy.get("count") is None:
+        new_copy["count"] = 1
+    result.append(new_copy)
+    return result, False
+
+
+def suggest_lessons(records, query, limit=5):
+    """Rank lessons by keyword overlap, then count desc, then newest. Score>0 only."""
+    if limit is not None:
+        try:
+            limit = int(limit)
+        except Exception:
+            limit = 5
+        if limit <= 0:
+            return []
+    query_tokens = set(re.findall(r"[a-z0-9]+", str(query or "").lower()))
+    if not query_tokens:
+        return []
+    scored = []
+    for idx, record in enumerate(records or []):
+        if not isinstance(record, dict):
+            continue
+        haystack = f"{record.get('kind', '')} {record.get('text', '')}"
+        record_tokens = set(re.findall(r"[a-z0-9]+", haystack.lower()))
+        score = len(query_tokens & record_tokens)
+        if score <= 0:
+            continue
+        try:
+            count = int(record.get("count", 1))
+        except Exception:
+            count = 1
+        epoch = record.get("epoch")
+        try:
+            epoch_val = int(epoch) if epoch else 0
+        except Exception:
+            epoch_val = 0
+        if not epoch_val:
+            epoch_val = parse_iso_epoch(record.get("ts")) or 0
+        scored.append((-score, -count, -epoch_val, idx, dict(record)))
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    ranked = [item[4] for item in scored]
+    return ranked if limit is None else ranked[:limit]
+
+
+def is_session_missing(expected_active, found, running_count):
+    """True when a session is expected/running jobs exist but none was found."""
+    try:
+        running = int(running_count)
+    except Exception:
+        try:
+            running = len(running_count) if running_count is not None else 0
+        except Exception:
+            running = 0
+    return bool((expected_active or running > 0) and not found)
+
+
+def _decode_partial(b):
+    """Decode partial subprocess output: None->'', str passthrough, bytes utf-8/replace."""
+    if b is None:
+        return ""
+    if isinstance(b, str):
+        return b
+    if isinstance(b, (bytes, bytearray)):
+        return bytes(b).decode("utf-8", errors="replace")
+    return str(b)
+
+
+def classify_failure(rc, out, err):
+    """Classify a failed job as 'fatal' (no retry/recover) or 'retryable'."""
+    text = f"{_decode_partial(out)}\n{_decode_partial(err)}".lower()
+    fatal_markers = (
+        "syntaxerror",
+        "indentationerror",
+        "modulenotfounderror",
+        "importerror",
+        "nameerror",
+        "typeerror",
+        "attributeerror",
+        "assertionerror",
+        "unauthorized",
+        "authentication failed",
+        "invalid api key",
+    )
+    if any(marker in text for marker in fatal_markers):
+        return "fatal"
+    return "retryable"
+
+
+def _deadman_url(cfg):
+    """Return configured dead-man ping URL (never persisted/logged), or ''."""
+    cfg = cfg or {}
+    env_name = cfg.get("deadman_ping_env", "JARVIS_DEADMAN_PING_URL") or "JARVIS_DEADMAN_PING_URL"
+    try:
+        return os.environ.get(str(env_name), "").strip()
+    except Exception:
+        return ""
+
+
+def _deadman_configured(cfg):
+    url = _deadman_url(cfg)
+    return bool(url and not url.startswith("agent-vault:"))
+
+
+def _read_pidfile_pid():
+    """Parse watchdog.pid, returning int pid or None."""
+    try:
+        return int(WATCHDOG_PID_PATH.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def _acquire_watchdog_lock():
+    """Acquire exclusive non-blocking flock on state/watchdog.lock.
+
+    Returns the lock file object (kept in a global for the daemon lifetime),
+    or None on contention / failure to lock.
+    """
+    global _WATCHDOG_LOCK_FD
+    ensure_dirs()
+    lock_path = STATE_DIR / "watchdog.lock"
+    try:
+        lock_file = open(str(lock_path), "a+", encoding="utf-8")
+    except Exception:
+        return None
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+            return None
+    _WATCHDOG_LOCK_FD = lock_file
+    return lock_file
+
+
+def _safe_job_id(jid):
+    """True if jid matches ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ and has no '..'."""
+    if not isinstance(jid, str) or not jid:
+        return False
+    if ".." in jid:
+        return False
+    return re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", jid) is not None
+
+
+def _stamp_updated(job):
+    job["updated_at"] = now_iso()
+    job["updated_epoch"] = int(time.time())
+
+
+def _stamp_started(job):
+    if not job.get("started_epoch"):
+        job["started_epoch"] = int(time.time())
+        job["started_at"] = now_iso()
+
+
+def _stamp_finished(job):
+    finished = int(time.time())
+    job["finished_epoch"] = finished
+    job["finished_at"] = now_iso()
+    start = None
+    try:
+        start = int(job.get("started_epoch") or 0) or None
+    except Exception:
+        start = None
+    if not start:
+        start = parse_iso_epoch(job.get("started_at")) or parse_iso_epoch(job.get("created_at"))
+    if not start:
+        try:
+            start = int(job.get("created_epoch") or 0) or None
+        except Exception:
+            start = None
+    if not start:
+        try:
+            start = int(job.get("updated_epoch") or 0) or None
+        except Exception:
+            start = None
+    if not start:
+        start = parse_iso_epoch(job.get("updated_at"))
+    job["duration_sec"] = max(0, finished - start) if start else None
+
+
+def touch_heartbeat(source="watchdog"):
+    """Write heartbeat.json; optionally ping dead-man URL without recording it.
+
+    watchdog_pid is the pidfile pid only when _pid_is_watchdog verifies it,
+    else this process pid only for source=="watchdog" (manual/once touches
+    never stamp an ephemeral or unverified pid).
+    """
+    ensure_dirs()
+    cfg = load_config()
+    pidfile_pid = _read_pidfile_pid()
+    if _pid_is_watchdog(pidfile_pid):
+        watchdog_pid = pidfile_pid
+    elif source == "watchdog":
+        watchdog_pid = os.getpid()
+    else:
+        watchdog_pid = None
+    hb = {
+        "ts": now_iso(),
+        "epoch": int(time.time()),
+        "source": source,
+        "watchdog_pid": watchdog_pid,
+    }
+    url = _deadman_url(cfg)
+    if url and not url.startswith("agent-vault:"):
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                hb["ping_http"] = status
+                hb["ping_ok"] = 200 <= status < 300
+        except urllib.error.HTTPError as exc:
+            hb["ping_http"] = int(exc.code)
+            hb["ping_ok"] = False
+        except Exception:
+            hb["ping_http"] = None
+            hb["ping_ok"] = False
+    write_json_atomic(HEARTBEAT_PATH, hb)
+    return dict(hb)
+
+
+def read_heartbeat():
+    """Read heartbeat.json, returning {} if absent/invalid."""
+    data = read_json(HEARTBEAT_PATH, {})
+    return dict(data) if isinstance(data, dict) else {}
+
+
+def heartbeat_status(cfg=None):
+    """Summarize heartbeat presence/freshness."""
+    if cfg is None:
+        cfg = load_config()
+    try:
+        threshold_sec = int(cfg.get("heartbeat_stale_sec", DEFAULT_CONFIG["heartbeat_stale_sec"]))
+    except Exception:
+        threshold_sec = int(DEFAULT_CONFIG["heartbeat_stale_sec"])
+    hb = read_heartbeat()
+    present = bool(hb)
+    epoch = hb.get("epoch") if hb else None
+    if not epoch and hb:
+        epoch = parse_iso_epoch(hb.get("ts"))
+    age_sec = heartbeat_age(int(time.time()), epoch)
+    return {
+        "present": present,
+        "age_sec": age_sec,
+        "stale": is_heartbeat_stale(age_sec, threshold_sec),
+        "threshold_sec": threshold_sec,
+        "heartbeat": hb,
+        "deadman_ping_configured": _deadman_configured(cfg),
+        "ctl_version": CTL_VERSION,
+    }
+
+
+def load_lessons():
+    """Load lessons.jsonl records, skipping blank/corrupt lines."""
+    if not LESSONS_PATH.is_file():
+        return []
+    records = []
+    try:
+        lines = LESSONS_PATH.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _write_lessons(records):
+    """Atomically rewrite lessons.jsonl (0600 via tmp+replace)."""
+    ensure_dirs()
+    LESSONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_lessons_", dir=str(LESSONS_PATH.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for record in records:
+                f.write(json.dumps(record) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, LESSONS_PATH)
+        try:
+            os.chmod(LESSONS_PATH, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def record_lesson(kind, text, job_id=None, source="auto"):
+    """Record (deduped) lesson, truncate text to 500 chars, rewrite jsonl 0600."""
+    ensure_dirs()
+    text_value = str(text if text is not None else "")[:500]
+    kind_value = str(kind if kind is not None else "")
+    record = {
+        "key": lesson_key(kind_value, text_value),
+        "kind": kind_value,
+        "text": text_value,
+        "count": 1,
+        "ts": now_iso(),
+        "epoch": int(time.time()),
+        "job_id": job_id,
+        "source": source,
+    }
+    lock_file = None
+    if fcntl is not None:
+        try:
+            lock_file = open(str(LESSONS_PATH) + ".lock", "a+", encoding="utf-8")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+            lock_file = None
+    try:
+        merged_records, _merged = merge_lesson(load_lessons(), record)
+        _write_lessons(merged_records)
+    finally:
+        if lock_file is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+    for item in merged_records:
+        if isinstance(item, dict) and item.get("key") == record["key"]:
+            return dict(item)
+    return dict(record)
+
+
+def _pid_alive(pid):
+    """True only if pid is a positive int naming a live process."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
+def _pid_is_watchdog(pid):
+    """True only if pid is alive and its /proc cmdline names jarvis-ctl.
+
+    Unreadable /proc yields False (identity unverifiable), EXCEPT the
+    documented own-pid test exception: pid == os.getpid() is True, since a
+    test harness / in-process caller is itself the ctl code under test.
+    """
+    if not _pid_alive(pid):
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        raw = Path("/proc/%d/cmdline" % pid).read_bytes()
+    except Exception:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    return "jarvis-ctl" in text
+
+
+def _watchdog_alive():
+    """Watchdog liveness: any of pidfile pid / heartbeat pid passes _pid_is_watchdog."""
+    candidates = [_read_pidfile_pid()]
+    try:
+        hb = read_heartbeat()
+        if isinstance(hb, dict):
+            candidates.append(hb.get("watchdog_pid"))
+    except Exception:
+        pass
+    return any(_pid_is_watchdog(p) for p in candidates)
+
+
+def snapshot_fresh(snap, now_epoch, threshold_sec):
+    """True if snapshot was checked within threshold*3 seconds (and ever checked).
+
+    Also requires last_status not in {sessions_unreachable, auth_required}:
+    fresh means successfully observed, not merely recently written.
+    """
+    if not isinstance(snap, dict):
+        return False
+    if snap.get("last_status") in ("sessions_unreachable", "auth_required"):
+        return False
+    try:
+        last_checked = int(snap.get("last_checked_ts") or 0)
+    except Exception:
+        return False
+    if last_checked <= 0:
+        return False
+    try:
+        return (int(now_epoch) - last_checked) <= int(threshold_sec) * 3
+    except Exception:
+        return False
+
+
+def _healthz_checks(cfg=None):
+    """Compute healthz check bools (state/config/auth/heartbeat/disk/mem)."""
+    if cfg is None:
+        cfg = load_config()
+    ensure_dirs()
+    state_writable = False
+    probe = STATE_DIR / f".healthz_probe_{os.getpid()}"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        state_writable = os.access(str(STATE_DIR), os.W_OK)
+        probe.unlink(missing_ok=True)
+    except Exception:
+        state_writable = False
+        try:
+            if probe.exists():
+                probe.unlink()
+        except Exception:
+            pass
+    config_ok = (cfg.get("never_auto_stop_daytona") is True
+                 and not (cfg.get("_config_errors") or []))
+    auth_ready = bool(colab_auth_state().get("ready"))
+    heartbeat_fresh = not heartbeat_status(cfg)["stale"]
+    try:
+        min_free = float(cfg.get("min_disk_free_gb", DEFAULT_CONFIG["min_disk_free_gb"]))
+    except Exception:
+        min_free = float(DEFAULT_CONFIG["min_disk_free_gb"])
+    try:
+        disk_ok = (shutil.disk_usage(str(STATE_DIR)).free / 1e9) > min_free
+    except Exception:
+        disk_ok = False
+    try:
+        mem_avail_mb = system_health().get("mem_avail_mb")
+    except Exception:
+        mem_avail_mb = None
+    mem_ok = True if mem_avail_mb is None else mem_avail_mb > 256
+    try:
+        watchdog_alive = bool(_watchdog_alive())
+    except Exception:
+        watchdog_alive = False
+    try:
+        snapshot_threshold_sec = int(cfg.get("heartbeat_stale_sec", DEFAULT_CONFIG["heartbeat_stale_sec"]))
+    except Exception:
+        snapshot_threshold_sec = int(DEFAULT_CONFIG["heartbeat_stale_sec"])
+    try:
+        _snap_cfg = dict(DEFAULT_CONFIG)
+        if isinstance(cfg, dict):
+            _snap_cfg.update(cfg)
+        _snap = load_snapshot(_snap_cfg)
+    except Exception:
+        _snap = {}
+    try:
+        snapshot_is_fresh = bool(snapshot_fresh(_snap, int(time.time()), snapshot_threshold_sec))
+    except Exception:
+        snapshot_is_fresh = False
+    return {
+        "state_writable": bool(state_writable),
+        "config_ok": bool(config_ok),
+        "auth_ready": bool(auth_ready),
+        "heartbeat_fresh": bool(heartbeat_fresh),
+        "disk_ok": bool(disk_ok),
+        "mem_ok": bool(mem_ok),
+        "watchdog_alive": bool(watchdog_alive),
+        "snapshot_fresh": bool(snapshot_is_fresh),
+    }
+
+
+def emit_alert(kind, message, details=None):
+    """Append a structured alert to alerts.jsonl and optionally forward via env webhook."""
+    ensure_dirs()
+    event = {
+        "ts": now_iso(),
+        "epoch": int(time.time()),
+        "kind": kind,
+        "message": message,
+        "details": details or {},
+    }
+    try:
+        if ALERTS_PATH.is_file() and ALERTS_PATH.stat().st_size > 5 * 1024 * 1024:
+            rotated = ALERTS_PATH.with_name(ALERTS_PATH.name + ".1")
+            os.replace(str(ALERTS_PATH), str(rotated))
+    except Exception:
+        pass
+    fd = os.open(str(ALERTS_PATH), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except Exception:
+        pass
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event) + "\n")
+
+    cfg = load_config()
+    hook_url = os.environ.get(cfg.get("alert_webhook_env", "JARVIS_ALERT_WEBHOOK_URL"), "").strip()
+    if hook_url and not hook_url.startswith("agent-vault:"):
+        try:
+            req = urllib.request.Request(
+                hook_url,
+                data=json.dumps({"text": f"[Jarvis:{kind}] {message}", "event": event}).encode(),
+                method="POST",
+                headers={"content-type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=5).read()
+        except Exception:
+            pass
+    return event
+
+
+def load_snapshot(cfg):
+    """Load Colab session snapshot, filling defaults for missing keys."""
+    defaults = {
+        "session_name": cfg.get("colab_session_name", "jarvis-colab") if isinstance(cfg, dict) else "jarvis-colab",
+        "runtime_requested": "cpu",
+        "runtime_actual": None,
+        "packages": [],
+        "setup_commands": [],
+        "expected_active": False,
+        "last_activity_ts": 0,
+        "last_checked_ts": 0,
+        "last_status": "unknown",
+        "last_stop_reason": None,
+        "recovery_count": 0,
+        "last_endpoint": None,
+        "sessions_rc": None,
+        "observed_sessions": None,
+        "unnamed_sessions": None,
+        "recovery_epochs": [],
+        "updated_at": None,
+        "last_sessions_unreachable_alert_epoch": None,
+        "last_session_lost_alert_epoch": None,
+    }
+    snap = read_json(SNAPSHOT_PATH, {})
+    if not isinstance(snap, dict) or not snap:
+        return defaults
+    merged = dict(defaults)
+    merged.update(snap)
+    return merged
+
+
+def save_snapshot(snap):
+    """Persist Colab session snapshot."""
+    snap["updated_at"] = now_iso()
+    write_json_atomic(SNAPSHOT_PATH, snap)
+
+
+def colab_auth_state():
+    """Check without blocking or printing secrets whether Colab auth is configured."""
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    keyring_enc = cfg_home / "colab-cli/keyring.enc"
+    keyring_key = cfg_home / "colab-cli/.keyring.key"
+    adc_file = cfg_home / "gcloud/application_default_credentials.json"
+    gac_env = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
+
+    if keyring_enc.is_file() and keyring_key.is_file() and keyring_enc.stat().st_size > 20:
+        return {"ready": True, "provider": "oauth2"}
+    if adc_file.is_file() or (gac_env and Path(gac_env).is_file()):
+        return {"ready": True, "provider": "adc"}
+    return {
+        "ready": False,
+        "provider": None,
+        "action_required": (
+            "Authorize Colab inside jarvis-host without plaintext secrets: run "
+            "`colab-safe whoami` (remote OAuth2 consent code) or "
+            "`gcloud auth application-default login --scopes=openid,"
+            "https://www.googleapis.com/auth/cloud-platform,"
+            "https://www.googleapis.com/auth/userinfo.email,"
+            "https://www.googleapis.com/auth/colaboratory` and use `--auth=adc`."
+        ),
+    }
+
+
+def run_colab(args, timeout=90, auth_provider=None):
+    """Execute colab CLI safely with stdin closed so it can never hang on prompts."""
+    auth = colab_auth_state()
+    if not auth["ready"]:
+        return 78, "", auth["action_required"]
+    cmd = [COLAB_BIN]
+    prov = auth_provider or auth["provider"]
+    if prov == "adc":
+        cmd.append("--auth=adc")
+    cmd.extend(args)
+    try:
+        r = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout, r.stderr
+    except FileNotFoundError as e:
+        return 127, "", str(e)
+    except subprocess.TimeoutExpired as e:
+        partial_err = _decode_partial(e.stderr)
+        timeout_note = f"colab command timed out after {timeout}s"
+        if partial_err:
+            err_text = partial_err if partial_err.endswith("\n") else partial_err + "\n"
+            err_text += timeout_note
+        else:
+            err_text = timeout_note
+        return 124, _decode_partial(e.stdout), err_text
+
+
+def select_runtime(workload="auto", script_path=None):
+    """Choose Colab runtime and fallback chain based on workload or script inspection."""
+    cfg = load_config()
+    w = (workload or "auto").lower().strip()
+    reason = f"explicit workload={w}"
+
+    if w == "auto":
+        text = ""
+        if script_path and Path(script_path).is_file():
+            text = Path(script_path).read_text(encoding="utf-8", errors="replace").lower()
+        if any(k in text for k in ("# jarvis:gpu", "torch.cuda", "cuda", "nvidia", "diffusers", "whisper", "cupy")):
+            w = "t4"
+            reason = "detected GPU/CUDA indicators in script"
+        elif any(k in text for k in ("# jarvis:high-mem", "polars", "dask", "pyarrow", "hyperframes", "ffmpeg")):
+            w = "high-mem"
+            reason = "detected high-memory/media indicators in script"
+        else:
+            w = "cpu"
+            reason = "lightweight/standard workload default"
+    elif w == "light":
+        w = "cpu"
+    elif w == "ram":
+        w = "high-mem"
+    elif w == "gpu":
+        w = "t4"
+
+    if w not in RUNTIME_FLAGS:
+        reason = "unknown->cpu: workload=%r normalized to cpu" % (w,)
+        w = "cpu"
+
+    chain = cfg["fallback_chain"].get(w, [w, "cpu"] if w != "cpu" else ["cpu"])
+    return {"requested": w, "fallback_chain": chain, "reason": reason}
+
+
+def parse_sessions_output(out):
+    """Parse `colab sessions` lines into structured dicts."""
+    sessions = []
+    for line in out.splitlines():
+        m = re.match(r"^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s+([^|]+)\|\s+Shape:\s+([^|]+)\|\s+Variant:\s+([^|]+)(?:\|\s+Status:\s+(.+))?$", line.strip())
+        if m:
+            sessions.append({
+                "name": m.group(1).strip(),
+                "endpoint": m.group(2).strip(),
+                "hardware": m.group(3).strip(),
+                "shape": m.group(4).strip(),
+                "variant": m.group(5).strip(),
+                "status": (m.group(6) or "UNKNOWN").strip(),
+            })
+    return sessions
+
+
+def runtime_mismatch(requested, hardware):
+    """True only when a GPU runtime was requested but actual hardware is CPU."""
+    requested_normalized = str(requested or "").strip().lower()
+    if requested_normalized not in ("t4", "l4", "a100", "gpu"):
+        return False
+    return "cpu" in str(hardware or "").lower()
+
+
+def _ensure_failure_class(text):
+    """Classify ensure/start failure: auth_required|egress_blocked|session_start_failed.
+
+    Auth markers are checked BEFORE egress bare-hostname markers, so a
+    401/auth-url mentioning colab.research.google.com classifies as
+    auth_required rather than egress_blocked.
+    """
+    t = str(text or "").lower()
+    if any(m in t for m in ("unauthorized", "authentication failed", "invalid api key",
+                            "whoami", "authorize colab", "auth_required", "401")):
+        return "auth_required"
+    egress_markers = ("errno 104", "connection reset", "colab.research.google.com",
+                      "colab.googleusercontent.com", "/tun/m")
+    if any(m in t for m in egress_markers):
+        return "egress_blocked"
+    return "session_start_failed"
+
+
+def ensure_colab_session(session_name=None, runtime="cpu", packages=None, setup_commands=None):
+    """Start or reuse a Colab session with fallback chain, saving snapshot."""
+    cfg = load_config()
+    sname = session_name or cfg["colab_session_name"]
+    snap = load_snapshot(cfg)
+    auth = colab_auth_state()
+    if not auth["ready"]:
+        snap["last_status"] = "auth_required"
+        snap["last_checked_ts"] = int(time.time())
+        save_snapshot(snap)
+        return {"ok": False, "auth_required": True, "failure_class": "auth_required", "error": auth["action_required"], "snapshot": snap}
+
+    plan = select_runtime(runtime)
+    rc, out, err = run_colab(["sessions"], timeout=30)
+    if rc == 0:
+        for s in parse_sessions_output(out):
+            if s["name"] == sname:
+                if runtime_mismatch(plan["requested"], s.get("hardware")):
+                    stop_colab_session(sname, reason="runtime_mismatch", cancel_preflight=False)
+                    break
+                snap.update({
+                    "session_name": sname,
+                    "runtime_requested": plan["requested"],
+                    "runtime_actual": s["hardware"].lower(),
+                    "last_endpoint": s["endpoint"],
+                    "expected_active": True,
+                    "last_checked_ts": int(time.time()),
+                    "last_status": s["status"],
+                })
+                save_snapshot(snap)
+                return {"ok": True, "reused": True, "session": s, "snapshot": snap}
+    last_err = ""
+    for candidate in plan["fallback_chain"]:
+        flags = RUNTIME_FLAGS.get(candidate, [])
+        rc, out, err = run_colab(["new", "-s", sname, *flags], timeout=90)
+        if rc == 0:
+            _, sout, _ = run_colab(["status", "-s", sname], timeout=30)
+            parsed = parse_sessions_output(sout)
+            sess = parsed[0] if parsed else {"name": sname, "hardware": candidate.upper(), "status": "IDLE", "endpoint": ""}
+            pkgs = packages if packages is not None else snap.get("packages", [])
+            cmds = setup_commands if setup_commands is not None else snap.get("setup_commands", [])
+            if pkgs:
+                run_colab(["install", "-s", sname, *pkgs], timeout=180)
+            for sc in cmds:
+                run_colab(["ssh", "-s", sname, "--", sc], timeout=120)
+            snap.update({
+                "session_name": sname,
+                "runtime_requested": plan["requested"],
+                "runtime_actual": candidate,
+                "packages": pkgs,
+                "setup_commands": cmds,
+                "last_endpoint": sess.get("endpoint"),
+                "expected_active": True,
+                "last_activity_ts": int(time.time()),
+                "last_checked_ts": int(time.time()),
+                "last_status": sess.get("status", "IDLE"),
+                "last_stop_reason": None,
+            })
+            save_snapshot(snap)
+            emit_alert("COLAB_STARTED", f"Started Colab session '{sname}' ({candidate})", {"runtime": candidate, "endpoint": sess.get("endpoint")})
+            return {"ok": True, "reused": False, "session": sess, "snapshot": snap}
+        last_err = (err or out).strip()
+        time.sleep(2)
+
+    failure_class = _ensure_failure_class(last_err)
+    emit_alert("COLAB_START_FAILED", f"Failed to start Colab '{sname}': {last_err[:200]}", {"runtime": runtime, "failure_class": failure_class})
+    return {"ok": False, "error": last_err, "failure_class": failure_class, "snapshot": snap}
+
+
+def stop_colab_session(session_name=None, reason="manual_stop", cancel_preflight=True):
+    """Stop ONLY the Colab session (never Daytona).
+
+    On success, cancels running/queued/preflight local jobs (all modes,
+    including mode=relay tombstones) so the watchdog/dispatch cannot
+    resurrect them; expected_active=False only when rc==0. Internal
+    runtime-mismatch stops pass cancel_preflight=False so a dispatch never
+    cancels its own preflight job during ensure.
+    """
+    cfg = load_config()
+    sname = session_name or cfg["colab_session_name"]
+    snap = load_snapshot(cfg)
+    rc, out, err = run_colab(["stop", "-s", sname], timeout=45)
+    cancelled_jobs = []
+    if rc == 0:
+        snap["expected_active"] = False
+        snap["last_status"] = "stopped"
+        ensure_dirs()
+        for job_path in sorted(JOBS_DIR.glob("*.json")):
+            job = read_json(job_path, {})
+            if not isinstance(job, dict) or not job:
+                continue
+            cancel_statuses = ("running", "queued", "preflight") if cancel_preflight else ("running", "queued")
+            if job.get("status") not in cancel_statuses:
+                continue
+            jid = job.get("job_id") or job_path.stem
+            job["status"] = "cancelled"
+            _stamp_finished(job)
+            _stamp_updated(job)
+            try:
+                write_json_atomic(job_path, job)
+            except Exception:
+                continue
+            cancelled_jobs.append(jid)
+            emit_alert("JOB_CANCELLED", f"Job {jid} cancelled (session stop reason={reason})",
+                       {"job_id": jid, "reason": reason})
+            try:
+                record_lesson("job_cancelled", "job cancelled on session stop", job_id=jid, source="auto")
+            except Exception:
+                pass
+    snap["last_checked_ts"] = int(time.time())
+    snap["last_stop_reason"] = reason
+    if rc != 0:
+        snap["last_status"] = f"stop_rc_{rc}"
+    save_snapshot(snap)
+    kind = "COLAB_IDLE_STOPPED" if reason == "idle_quota_guard" else "COLAB_STOPPED"
+    emit_alert(kind, f"Stopped Colab session '{sname}' (reason={reason})", {"rc": rc, "cancelled_jobs": cancelled_jobs})
+    return {"ok": rc == 0, "rc": rc, "out": out.strip(), "err": err.strip(), "snapshot": snap, "cancelled_jobs": cancelled_jobs}
+
+
+def _split_script_prefix(text):
+    """Split script into (prefix, body).
+
+    Consumes shebang/coding/blank/comment lines, then a leading module
+    docstring (single/multi-line string literal at the first code
+    position), then any bare/comment lines and __future__ lines, so the
+    inserted header lands after docstring+future imports.
+    Sync-marked: jarvis-cloud copies this verbatim (B4).
+    """
+    text = "" if text is None else str(text)
+    lines = text.splitlines(True)
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.strip()
+        if idx == 0 and line.startswith("#!"):
+            idx += 1
+            continue
+        if stripped == "":
+            idx += 1
+            continue
+        if stripped.startswith("#"):
+            idx += 1
+            continue
+        break
+    # Leading module docstring at first code position (via ast on the rest).
+    _doc_end = None
+    try:
+        _rest = "".join(lines[idx:])
+        if _rest.strip():
+            _tree = ast.parse(_rest)
+            if _tree.body and isinstance(_tree.body[0], ast.Expr):
+                _val = _tree.body[0].value
+                if isinstance(_val, ast.Constant) and isinstance(_val.value, str):
+                    _doc_end = _tree.body[0].end_lineno
+    except Exception:
+        _doc_end = None
+    if _doc_end:
+        idx += int(_doc_end)
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.strip()
+        if stripped == "":
+            idx += 1
+            continue
+        if stripped.startswith("#"):
+            idx += 1
+            continue
+        if re.match(r"from\s+__future__\s+import\b", stripped):
+            idx += 1
+            continue
+        break
+    return "".join(lines[:idx]), "".join(lines[idx:])
+
+
+def wrap_script_with_checkpoint(script_text, job_id, prior_ckpt):
+    """Insert checkpoint/artifact helpers after any shebang/coding/future prefix."""
+    if not isinstance(prior_ckpt, dict):
+        prior_ckpt = {}
+    ckpt_json = json.dumps(prior_ckpt)
+    ckpt_filename = "%s.json" % (job_id,)
+    header = (
+        "import json as _j_json, os as _j_os, pathlib as _j_pathlib\n"
+        "JARVIS_JOB_ID = %r\n" % (job_id,)
+        + "_j_base = _j_pathlib.Path('/content/.jarvis_ckpt') if _j_pathlib.Path('/content').is_dir() else _j_pathlib.Path(_j_os.environ.get('JARVIS_CKPT_DIR', '/tmp/.jarvis_ckpt'))\n"
+        + "JARVIS_CKPT_FILE = _j_base / %r\n" % (ckpt_filename,)
+        + "JARVIS_CKPT_FILE.parent.mkdir(parents=True, exist_ok=True)\n"
+        + "_jarvis_initial_ckpt = _j_json.loads(%r)\n" % (ckpt_json,)
+        + "if _jarvis_initial_ckpt:\n"
+        + "    JARVIS_CKPT_FILE.write_text(_j_json.dumps(_jarvis_initial_ckpt))\n"
+        + "def jarvis_load_checkpoint(default=None):\n"
+        + "    if JARVIS_CKPT_FILE.exists():\n"
+        + "        return _j_json.loads(JARVIS_CKPT_FILE.read_text())\n"
+        + "    return dict(_jarvis_initial_ckpt) if _jarvis_initial_ckpt else (default if default is not None else {})\n"
+        + "def jarvis_save_checkpoint(state):\n"
+        + "    JARVIS_CKPT_FILE.write_text(_j_json.dumps(state))\n"
+        + "    print('JARVIS_CKPT_JSON:' + _j_json.dumps(state), flush=True)\n"
+        + "def jarvis_artifact(path, label=None):\n"
+        + "    print('JARVIS_ARTIFACT_JSON:' + _j_json.dumps({'path': str(path), 'label': label}), flush=True)\n"
+        + "# --- user job below ---\n"
+    )
+    prefix, body = _split_script_prefix(script_text)
+    return prefix + header + body
+
+
+def extract_checkpoints(stdout_text, fallback_ckpt):
+    """Extract latest dict JARVIS_CKPT_JSON payload from job stdout (dict-only)."""
+    latest = dict(fallback_ckpt) if isinstance(fallback_ckpt, dict) else {}
+    clean_lines = []
+    for line in str(stdout_text or "").splitlines():
+        if line.startswith("JARVIS_CKPT_JSON:"):
+            try:
+                parsed = json.loads(line.split("JARVIS_CKPT_JSON:", 1)[1])
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                latest = parsed
+        else:
+            clean_lines.append(line)
+    return latest, "\n".join(clean_lines)
+
+
+def extract_artifacts(stdout_text):
+    """Extract JARVIS_ARTIFACT_JSON entries as (list, clean_text, errors).
+
+    Malformed registration lines are stripped from clean text and reported
+    in errors as {"raw": line[:200], "error": "malformed_artifact_json"}.
+    Sync-marked: jarvis-cloud copies this verbatim (B4).
+    """
+    artifacts = []
+    clean_lines = []
+    errors = []
+    for line in str(stdout_text or "").splitlines():
+        if line.startswith("JARVIS_ARTIFACT_JSON:"):
+            try:
+                parsed = json.loads(line.split("JARVIS_ARTIFACT_JSON:", 1)[1])
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("path") is not None:
+                artifacts.append({"path": str(parsed.get("path")), "label": parsed.get("label")})
+            else:
+                errors.append({"raw": line[:200], "error": "malformed_artifact_json"})
+        else:
+            clean_lines.append(line)
+    return artifacts, "\n".join(clean_lines), errors
+
+
+def _sanitize_artifact_basename(path, used=None):
+    """Sanitize artifact basename for local storage."""
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", str(path or "").replace("\\", "/").rstrip("/").split("/")[-1])
+    if not base or base in (".", ".."):
+        base = "artifact"
+    if used is not None:
+        if base in used:
+            stem = base
+            suffix = ""
+            if "." in base[1:]:
+                stem, ext = base.rsplit(".", 1)
+                suffix = "." + ext
+            n = 2
+            candidate = "%s_%d%s" % (stem, n, suffix)
+            while candidate in used:
+                n += 1
+                candidate = "%s_%d%s" % (stem, n, suffix)
+            base = candidate
+        used.add(base)
+    return base
+
+
+def _probe_artifact_sizes(sname, paths):
+    """One exec size-probe snippet printing JARVIS_SIZE_JSON:{path:size}.
+
+    Returns {} on any probe failure (callers then rely on post-download
+    size checks only).
+    """
+    if not paths:
+        return {}
+    snippet = (
+        "import json as _j, os as _o\n"
+        "_paths = %r\n"
+        "_sizes = {}\n"
+        "for _p in _paths:\n"
+        "    try:\n"
+        "        _sizes[_p] = _o.path.getsize(_p)\n"
+        "    except Exception:\n"
+        "        _sizes[_p] = None\n"
+        "print('JARVIS_SIZE_JSON:' + _j.dumps(_sizes), flush=True)\n"
+    ) % (list(paths),)
+    tmp_script = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(snippet)
+            tmp_script = tf.name
+        rc, out, err = run_colab(["exec", "-s", sname, "-f", tmp_script], timeout=120)
+        if rc != 0:
+            return {}
+        for line in str(out or "").splitlines():
+            if line.startswith("JARVIS_SIZE_JSON:"):
+                try:
+                    parsed = json.loads(line.split("JARVIS_SIZE_JSON:", 1)[1])
+                except Exception:
+                    return {}
+                return parsed if isinstance(parsed, dict) else {}
+        return {}
+    except Exception:
+        return {}
+    finally:
+        if tmp_script and os.path.exists(tmp_script):
+            try:
+                os.unlink(tmp_script)
+            except Exception:
+                pass
+
+
+def _download_job_artifacts(job_id, sname, artifacts, max_artifacts=None, max_total_mb=None):
+    """Download artifacts under /content/ (50MB/file cap); return (manifest, errors).
+
+    Unified manifest schema: {path,label,size,remote_path,stored_path,
+    local_path,storage:"daytona"} (stored==local==Daytona path, local_path
+    kept for back-compat). One pre-download size probe (fallback:
+    post-check only); count/total caps stop further harvesting with
+    error entries. Never raises.
+    Sync-marked: harvest caps/schema mirrored in jarvis-cloud relay (B4).
+    """
+    manifest = []
+    errors = []
+    used_names = set()
+    try:
+        _cfg = load_config()
+    except Exception:
+        _cfg = {}
+    if max_artifacts is None:
+        try:
+            max_artifacts = int(_cfg.get("max_artifacts_per_job", 20))
+        except Exception:
+            max_artifacts = 20
+    if max_total_mb is None:
+        try:
+            max_total_mb = int(_cfg.get("max_artifact_total_mb", 200))
+        except Exception:
+            max_total_mb = 200
+    if max_artifacts < 1:
+        max_artifacts = 1
+    if max_total_mb < 1:
+        max_total_mb = 1
+    max_total_bytes = int(max_total_mb) * 1024 * 1024
+    candidates = list(artifacts or [])
+    if not candidates:
+        return manifest, errors
+    # Validate first so the probe only covers downloadable candidates.
+    valid_paths = []
+    for artifact in candidates:
+        if not isinstance(artifact, dict):
+            continue
+        _p = artifact.get("path")
+        if (isinstance(_p, str) and _p.startswith("/") and ".." not in _p.split("/")
+                and _p.startswith("/content/")):
+            valid_paths.append(_p)
+    probe_sizes = _probe_artifact_sizes(sname, valid_paths) if valid_paths else {}
+    total_bytes = 0
+    capped = None
+    for artifact in candidates:
+        if not isinstance(artifact, dict):
+            errors.append({"path": None, "label": None, "error": "invalid artifact entry"})
+            continue
+        path = artifact.get("path")
+        label = artifact.get("label")
+        if not isinstance(path, str) or not path.startswith("/"):
+            errors.append({"path": path, "label": label, "error": "artifact path must be absolute"})
+            continue
+        if ".." in path.split("/"):
+            errors.append({"path": path, "label": label, "error": "artifact path contains '..'"})
+            continue
+        if not path.startswith("/content/"):
+            errors.append({"path": path, "label": label, "error": "artifact path must start with /content/"})
+            continue
+        if capped is not None:
+            errors.append({"path": path, "label": label, "error": capped})
+            continue
+        if len(manifest) >= max_artifacts:
+            capped = "artifact count cap exceeded"
+            errors.append({"path": path, "label": label, "error": capped})
+            continue
+        probe_size = probe_sizes.get(path)
+        if isinstance(probe_size, (int, float)) and not isinstance(probe_size, bool):
+            if probe_size > 50 * 1024 * 1024:
+                errors.append({"path": path, "label": label, "size": int(probe_size),
+                               "error": "artifact exceeds 50MB cap"})
+                continue
+            if total_bytes + int(probe_size) > max_total_bytes:
+                capped = "artifact total size cap exceeded"
+                errors.append({"path": path, "label": label, "size": int(probe_size),
+                               "error": capped})
+                continue
+        local_dir = BASE_DIR / "artifacts" / str(job_id)
+        try:
+            local_dir.mkdir(parents=True, exist_ok=True)
+            local_path = local_dir / _sanitize_artifact_basename(path, used_names)
+            rc, out, err = run_colab(["download", "-s", sname, path, str(local_path)], timeout=180)
+            if rc != 0:
+                try:
+                    local_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                errors.append({"path": path, "label": label, "local_path": str(local_path),
+                               "error": (err or out or "download failed")[-500:], "rc": rc})
+                continue
+            try:
+                size = local_path.stat().st_size if local_path.is_file() else 0
+            except Exception:
+                size = 0
+            if size > 50 * 1024 * 1024:
+                try:
+                    local_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                errors.append({"path": path, "label": label, "local_path": str(local_path),
+                               "size": size, "error": "artifact exceeds 50MB cap"})
+                continue
+            if total_bytes + size > max_total_bytes:
+                capped = "artifact total size cap exceeded"
+                try:
+                    local_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                errors.append({"path": path, "label": label, "local_path": str(local_path),
+                               "size": size, "error": capped})
+                continue
+            total_bytes += size
+            manifest.append({
+                "path": path, "label": label, "size": size,
+                "remote_path": path, "stored_path": str(local_path),
+                "local_path": str(local_path), "storage": "daytona",
+            })
+        except Exception as exc:
+            errors.append({"path": path, "label": label, "error": str(exc)})
+    return manifest, errors
+
+
+def _job_cancel_requested(jid):
+    """True if the job file for jid currently has status=cancelled."""
+    if not _safe_job_id(jid):
+        return False
+    try:
+        current = read_json(JOBS_DIR / ("%s.json" % jid), {})
+    except Exception:
+        return False
+    return isinstance(current, dict) and current.get("status") == "cancelled"
+
+
+def _lesson_suggestions(text):
+    """Best-effort shadow lesson suggestions for a failure text (top 3)."""
+    try:
+        return suggest_lessons(load_lessons(), str(text or ""), limit=3)
+    except Exception:
+        return []
+
+
+def dispatch_job(script_path, workload="auto", job_id=None, resume=False, simulate_drop=False):
+    """Preflight, select runtime, dispatch job to Colab with checkpoint save/resume."""
+    cfg = load_config()
+    jid = job_id or ("job-%d" % int(time.time() * 1000))
+    if not _safe_job_id(jid):
+        return {"ok": False, "error": "invalid_job_id: %s" % (jid,), "failure_class": "invalid_job_id"}
+    sp = Path(script_path)
+    if not sp.is_file():
+        return {"ok": False, "error": f"script not found: {script_path}"}
+    job_file = JOBS_DIR / f"{jid}.json"
+    log_file = LOGS_DIR / f"{jid}.log"
+    prior = read_json(job_file, {}) if resume else {}
+    if not isinstance(prior, dict):
+        prior = {}
+    prior_ckpt = prior.get("checkpoint", {})
+    if not isinstance(prior_ckpt, dict):
+        prior_ckpt = {}
+
+    # Artifacts accumulate (union by path) across attempts; harvested at
+    # success and at terminal failure while the session is alive.
+    accumulated_artifacts = {}
+    artifact_extract_errors = []
+    for _prior_art in prior.get("artifacts") or []:
+        if isinstance(_prior_art, dict) and isinstance(_prior_art.get("path"), str):
+            accumulated_artifacts[_prior_art["path"]] = {
+                "path": _prior_art["path"], "label": _prior_art.get("label")}
+
+    plan = select_runtime(workload, sp)
+    job = {
+        "job_id": jid,
+        "script": str(sp),
+        "workload": plan["requested"],
+        "runtime_reason": plan["reason"],
+        "status": "preflight",
+        "attempt": prior.get("attempt", 0),
+        "max_attempts": cfg["max_dispatch_retries"],
+        "checkpoint": prior_ckpt,
+        "log_path": str(log_file),
+        "created_at": prior.get("created_at") or now_iso(),
+        "updated_at": now_iso(),
+        "started_epoch": prior.get("started_epoch"),
+        "finished_epoch": None,
+        "duration_sec": None,
+        "failure_class": prior.get("failure_class"),
+        "error": prior.get("error"),
+    }
+    _stamp_updated(job)
+    write_json_atomic(job_file, job)
+
+    try:
+        raw_code = sp.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        raw_code = ""
+        job["status"] = "failed"
+        job["failure_class"] = "fatal"
+        job["error"] = str(exc)
+        _stamp_finished(job)
+        _stamp_updated(job)
+        write_json_atomic(job_file, job)
+        emit_alert("JOB_FAILED", f"Job {jid} failed (fatal)", {"job_id": jid, "failure_class": "fatal"})
+        try:
+            record_lesson("job_failed", "job failed (fatal)", job_id=jid, source="auto")
+        except Exception:
+            pass
+        return {"ok": False, "job": job, "error": job["error"], "failure_class": "fatal",
+                "lesson_suggestions": _lesson_suggestions(job["error"])}
+    try:
+        compile(raw_code, str(sp), "exec")
+        compile(wrap_script_with_checkpoint(raw_code, jid, prior_ckpt), "<jarvis-wrapped>", "exec")
+    except Exception as exc:
+        job["status"] = "failed"
+        job["failure_class"] = "fatal"
+        job["error"] = str(exc)
+        _stamp_finished(job)
+        _stamp_updated(job)
+        write_json_atomic(job_file, job)
+        emit_alert("JOB_FAILED", f"Job {jid} failed (fatal)", {"job_id": jid, "failure_class": "fatal"})
+        try:
+            record_lesson("job_failed", "job failed (fatal)", job_id=jid, source="auto")
+        except Exception:
+            pass
+        return {"ok": False, "job": job, "error": job["error"], "failure_class": "fatal",
+                "lesson_suggestions": _lesson_suggestions(job["error"])}
+
+    auth = colab_auth_state()
+    if not auth["ready"]:
+        job["status"] = "auth_required"
+        job["failure_class"] = "auth_required"
+        job["error"] = auth["action_required"]
+        _stamp_finished(job)
+        _stamp_updated(job)
+        write_json_atomic(job_file, job)
+        emit_alert("AUTH_REQUIRED", "Colab authorization required on Daytona before dispatch", {"job_id": jid})
+        return {"ok": False, "auth_required": True, "failure_class": "auth_required", "job": job,
+                "error": auth["action_required"],
+                "lesson_suggestions": _lesson_suggestions(auth["action_required"])}
+
+    ensured = ensure_colab_session(runtime=plan["requested"])
+    if not ensured.get("ok"):
+        ensure_text = " ".join(str(ensured.get(k) or "") for k in ("error", "err", "out", "stdout", "stderr"))
+        failure_class = ensured.get("failure_class") or _ensure_failure_class(ensure_text)
+        job["status"] = "failed"
+        job["failure_class"] = failure_class
+        job["error"] = ensured.get("error") or ensure_text.strip() or "session_start_failed"
+        _stamp_finished(job)
+        _stamp_updated(job)
+        write_json_atomic(job_file, job)
+        emit_alert("JOB_FAILED", f"Job {jid} failed ({failure_class})", {"job_id": jid, "failure_class": failure_class})
+        try:
+            record_lesson("job_failed", "job failed (%s)" % failure_class, job_id=jid, source="auto")
+        except Exception:
+            pass
+        return {"ok": False, "job": job, "error": job["error"], "failure_class": failure_class,
+                "lesson_suggestions": _lesson_suggestions(job["error"])}
+
+    sname = cfg["colab_session_name"]
+    backoffs = cfg.get("retry_backoff_sec", [2, 5, 10])
+    try:
+        job_exec_timeout_sec = int(cfg.get("job_exec_timeout_sec", 1800))
+    except Exception:
+        job_exec_timeout_sec = 1800
+
+    def _accumulate_artifacts(found):
+        for _art in found or []:
+            if isinstance(_art, dict) and isinstance(_art.get("path"), str):
+                accumulated_artifacts[_art["path"]] = {
+                    "path": _art["path"], "label": _art.get("label")}
+
+    def _harvest_artifacts():
+        candidates = list(accumulated_artifacts.values())
+        if not candidates:
+            return [], list(artifact_extract_errors)
+        try:
+            manifest, harvest_errors = _download_job_artifacts(jid, sname, candidates)
+        except Exception as exc:
+            manifest, harvest_errors = [], [{"path": None, "label": None, "error": str(exc)}]
+        return manifest, list(artifact_extract_errors) + list(harvest_errors)
+
+    def _cancelled_result():
+        current = read_json(job_file, {})
+        if isinstance(current, dict) and current.get("status") == "cancelled":
+            if not current.get("finished_epoch"):
+                _stamp_finished(current)
+                _stamp_updated(current)
+                try:
+                    write_json_atomic(job_file, current)
+                except Exception:
+                    pass
+            return {"ok": False, "cancelled": True, "job": current,
+                    "error": current.get("error") or "cancelled",
+                    "failure_class": current.get("failure_class")}
+        job["status"] = "cancelled"
+        _stamp_finished(job)
+        _stamp_updated(job)
+        try:
+            write_json_atomic(job_file, job)
+        except Exception:
+            pass
+        return {"ok": False, "cancelled": True, "job": job,
+                "error": job.get("error") or "cancelled",
+                "failure_class": job.get("failure_class")}
+
+    for attempt in range(1, job["max_attempts"] + 1):
+        if _job_cancel_requested(jid):
+            return _cancelled_result()
+        job["attempt"] = attempt
+        job["status"] = "running"
+        _stamp_started(job)
+        _stamp_updated(job)
+        write_json_atomic(job_file, job)
+
+        wrapped = wrap_script_with_checkpoint(raw_code, jid, job["checkpoint"])
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(wrapped)
+            tmp_script = tf.name
+        try:
+            if simulate_drop and attempt == 1:
+                # Simulated session-loss test: stop session after writing step-1 checkpoint
+                rc = 1
+                out = 'JARVIS_CKPT_JSON:{"step": 1, "note": "simulated pre-drop checkpoint"}\n'
+                err = "Simulated Colab session termination mid-job"
+            else:
+                rc, out, err = run_colab(["exec", "-s", sname, "-f", tmp_script], timeout=job_exec_timeout_sec)
+        finally:
+            if os.path.exists(tmp_script):
+                os.unlink(tmp_script)
+
+        ckpt, _clean1 = extract_checkpoints(out, job["checkpoint"])
+        artifacts_found, clean_out, _art_errors = extract_artifacts(_clean1)
+        artifact_extract_errors.extend(_art_errors or [])
+        _accumulate_artifacts(artifacts_found)
+        if ckpt != job["checkpoint"]:
+            job["checkpoint"] = ckpt
+            emit_alert("JOB_CHECKPOINT", f"Saved checkpoint for {jid}",
+                       {"job_id": jid, "checkpoint_keys": list(ckpt.keys())[:50] if isinstance(ckpt, dict) else []})
+
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(f"=== Attempt {attempt} @ {now_iso()} rc={rc} ===\n{clean_out}\n{err}\n")
+
+        snap = load_snapshot(cfg)
+        snap["last_activity_ts"] = int(time.time())
+        save_snapshot(snap)
+
+        if _job_cancel_requested(jid):
+            return _cancelled_result()
+
+        if rc == 0:
+            job["status"] = "completed"
+            job["stdout_tail"] = clean_out[-2000:]
+            artifact_manifest, artifact_errors = _harvest_artifacts()
+            job["artifacts"] = artifact_manifest
+            job["artifact_errors"] = artifact_errors
+            job["failure_class"] = None
+            job["error"] = None
+            _stamp_finished(job)
+            _stamp_updated(job)
+            write_json_atomic(job_file, job)
+            emit_alert("JOB_DONE", f"Job {jid} completed on Colab '{sname}'", {"job_id": jid, "attempt": attempt})
+            if attempt > 1:
+                try:
+                    record_lesson("job_recovered", "job recovered after retry", job_id=jid, source="auto")
+                except Exception:
+                    pass
+            return {"ok": True, "job": job, "stdout": clean_out}
+
+        job["failure_class"] = classify_failure(rc, out, err)
+        job["error"] = (err or clean_out)[-1000:]
+        if job["failure_class"] == "fatal":
+            job["status"] = "failed"
+            _art_manifest, _art_errors = _harvest_artifacts()
+            job["artifacts"] = _art_manifest
+            job["artifact_errors"] = _art_errors
+            _stamp_finished(job)
+            _stamp_updated(job)
+            write_json_atomic(job_file, job)
+            emit_alert("JOB_FAILED", f"Job {jid} failed (fatal) on attempt {attempt}", {"job_id": jid, "rc": rc, "failure_class": "fatal"})
+            try:
+                record_lesson("job_failed", "job failed (fatal)", job_id=jid, source="auto")
+            except Exception:
+                pass
+            return {"ok": False, "job": job, "error": job.get("error"),
+                    "lesson_suggestions": _lesson_suggestions(job.get("error"))}
+        _stamp_updated(job)
+        write_json_atomic(job_file, job)
+        emit_alert("COLAB_RETRY", f"Job {jid} attempt {attempt} failed; recovering Colab", {"job_id": jid, "rc": rc})
+
+        if attempt < job["max_attempts"]:
+            try:
+                _backoffs = [float(x) for x in backoffs] if backoffs else [2, 5, 10]
+            except Exception:
+                _backoffs = [2, 5, 10]
+            if not _backoffs:
+                _backoffs = [0]
+            time.sleep(_backoffs[min(attempt - 1, len(_backoffs) - 1)])
+            if _job_cancel_requested(jid):
+                return _cancelled_result()
+            rec = recover_colab()
+            if _job_cancel_requested(jid):
+                return _cancelled_result()
+            rec_ok = bool(rec.get("ok")) if hasattr(rec, "get") else bool(rec)
+            if not rec_ok:
+                job["status"] = "failed"
+                _stamp_finished(job)
+                _stamp_updated(job)
+                write_json_atomic(job_file, job)
+                emit_alert("JOB_FAILED", f"Job {jid} failed after retries (retryable)", {"job_id": jid, "rc": rc, "failure_class": "retryable"})
+                try:
+                    record_lesson("job_failed", "job failed after retries (retryable)", job_id=jid, source="auto")
+                except Exception:
+                    pass
+                return {"ok": False, "job": job, "error": job.get("error"),
+                        "lesson_suggestions": _lesson_suggestions(job.get("error"))}
+
+    if _job_cancel_requested(jid):
+        return _cancelled_result()
+    job["status"] = "failed"
+    _art_manifest, _art_errors = _harvest_artifacts()
+    job["artifacts"] = _art_manifest
+    job["artifact_errors"] = _art_errors
+    _stamp_finished(job)
+    _stamp_updated(job)
+    write_json_atomic(job_file, job)
+    emit_alert("JOB_FAILED", f"Job {jid} failed after {job['max_attempts']} attempts", {"job_id": jid})
+    try:
+        _fc = job.get("failure_class") or "retryable"
+        _lesson_text = "job failed after retries (retryable)" if _fc == "retryable" else "job failed (%s)" % _fc
+        record_lesson("job_failed", _lesson_text, job_id=jid, source="auto")
+    except Exception:
+        pass
+    return {"ok": False, "job": job, "error": job.get("error"),
+            "lesson_suggestions": _lesson_suggestions(job.get("error"))}
+
+
+def _prune_recovery_epochs(snap, now_epoch=None):
+    """Return recovery_epochs within the trailing hour (snapshot untouched)."""
+    if now_epoch is None:
+        now_epoch = int(time.time())
+    raw = snap.get("recovery_epochs") if isinstance(snap, dict) else []
+    epochs = []
+    for _e in raw if isinstance(raw, list) else []:
+        try:
+            _ev = int(_e)
+        except Exception:
+            continue
+        if int(now_epoch) - _ev <= 3600:
+            epochs.append(_ev)
+    return epochs
+
+
+def _recovery_budget_exhausted(cfg, snap, now_epoch=None):
+    """Tick pre-check: True when the hourly recovery budget is spent.
+
+    Read-only (prunes in memory only); recover_colab debits the epoch, so
+    the tick pre-check never double-counts.
+    """
+    try:
+        budget = int((cfg or {}).get("recovery_budget_per_hour", 5))
+    except Exception:
+        budget = 5
+    if budget < 1:
+        budget = 1
+    return len(_prune_recovery_epochs(snap, now_epoch)) >= budget
+
+
+def recover_colab(force=False):
+    """Recreate Colab session from saved colab_snapshot.json.
+
+    Budget choke point: epochs are pruned, and unless force=True a spent
+    hourly budget refuses with recovery_budget_exhausted (throttled alert)
+    before any ensure. Otherwise the epoch is debited (appended+persisted)
+    BEFORE ensure runs. CLI `recover` passes force=True.
+    """
+    cfg = load_config()
+    snap = load_snapshot(cfg)
+    now = int(time.time())
+    epochs = _prune_recovery_epochs(snap, now)
+    snap["recovery_epochs"] = epochs
+    try:
+        budget = int(cfg.get("recovery_budget_per_hour", 5))
+    except Exception:
+        budget = 5
+    if budget < 1:
+        budget = 1
+    if not force and len(epochs) >= budget:
+        try:
+            _last_alert = int(snap.get("last_recovery_budget_alert_epoch") or 0)
+        except Exception:
+            _last_alert = 0
+        if now - _last_alert >= 3600:
+            emit_alert("RECOVERY_BUDGET_EXHAUSTED",
+                       "Colab recovery budget exhausted for this hour; skipping recovery",
+                       {"budget": budget})
+            snap["last_recovery_budget_alert_epoch"] = now
+        save_snapshot(snap)
+        return {"ok": False, "error": "recovery_budget_exhausted",
+                "budget_exhausted": True, "failure_class": "recovery_budget_exhausted",
+                "snapshot": snap}
+    snap["recovery_epochs"] = epochs + [now]
+    snap["recovery_count"] = snap.get("recovery_count", 0) + 1
+    save_snapshot(snap)
+    emit_alert("COLAB_RECOVERING", f"Auto-recovering Colab session '{snap['session_name']}'", {"recovery_count": snap["recovery_count"]})
+    res = ensure_colab_session(
+        session_name=snap.get("session_name"),
+        runtime=snap.get("runtime_requested", "cpu"),
+        packages=snap.get("packages", []),
+        setup_commands=snap.get("setup_commands", []),
+    )
+    if res.get("ok"):
+        emit_alert("COLAB_RECOVERED", f"Recovered Colab session '{snap['session_name']}'", {"runtime": res["snapshot"].get("runtime_actual")})
+        try:
+            record_lesson("colab_recovered", f"Colab session '{snap.get('session_name')}' recovered", source="auto")
+        except Exception:
+            pass
+    return res
+
+
+def active_jobs():
+    """Return list of all tracked job records."""
+    ensure_dirs()
+    jobs = []
+    for p in sorted(JOBS_DIR.glob("*.json")):
+        d = read_json(p)
+        if d:
+            jobs.append(d)
+    return jobs
+
+
+def select_prunable_jobs(jobs, now_epoch, max_age_sec):
+    """Return copies of terminal jobs older than max_age_sec, oldest first."""
+    if not isinstance(jobs, list):
+        return []
+    try:
+        now = int(now_epoch)
+    except Exception:
+        return []
+    try:
+        max_age = int(max_age_sec)
+    except Exception:
+        return []
+    terminal = {"completed", "failed", "cancelled"}
+    out = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        if job.get("status") not in terminal:
+            continue
+        if not _safe_job_id(job.get("job_id")):
+            continue
+        raw_epoch = job.get("finished_epoch") or job.get("updated_epoch")
+        if raw_epoch is not None:
+            try:
+                epoch = int(raw_epoch)
+            except Exception:
+                continue
+        else:
+            epoch = parse_iso_epoch(job.get("finished_at") or job.get("updated_at"))
+        if epoch is None:
+            continue
+        try:
+            age_sec = int(now - int(epoch))
+        except Exception:
+            continue
+        if age_sec <= max_age:
+            continue
+        candidate = dict(job)
+        candidate["job_id"] = job.get("job_id")
+        candidate["status"] = job.get("status")
+        candidate["age_sec"] = age_sec
+        out.append(candidate)
+    out.sort(key=lambda j: j.get("age_sec", 0), reverse=True)
+    return out
+
+
+def prune_jobs(max_age_sec, apply=False):
+    """List (dry-run) or unlink old terminal job records and their logs."""
+    selected = select_prunable_jobs(active_jobs(), int(time.time()), max_age_sec)
+    candidates = [
+        {"job_id": c.get("job_id"), "status": c.get("status"), "age_sec": c.get("age_sec")}
+        for c in selected
+    ]
+    removed = []
+    errors = []
+    if apply:
+        for cand in candidates:
+            jid = cand.get("job_id")
+            failed = False
+            for path in (JOBS_DIR / f"{jid}.json", LOGS_DIR / f"{jid}.log"):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    errors.append(f"{jid}: {e}")
+                    failed = True
+            if not failed:
+                removed.append(jid)
+    return {"dry_run": not apply, "candidates": candidates, "removed": removed, "errors": errors}
+
+
+def _resume_job_async(job_snapshot):
+    """Thread target for async resume; always leaves the in-flight registry."""
+    _jid = job_snapshot.get("job_id") if isinstance(job_snapshot, dict) else None
+    try:
+        dispatch_job(job_snapshot.get("script"), workload=job_snapshot.get("workload", "auto"),
+                     job_id=job_snapshot.get("job_id"), resume=True)
+    except Exception as exc:
+        try:
+            emit_alert("RESUME_FAILED",
+                       "Async resume failed for job %s: %s" % (_jid, str(exc)[:300]),
+                       {"job_id": _jid, "error": str(exc)[:500]})
+        except Exception:
+            pass
+    finally:
+        if _jid:
+            _RESUME_INFLIGHT.discard(_jid)
+
+
+def watchdog_tick(source="watchdog"):
+    """Run one cycle; touch heartbeat at start, and at end only on success."""
+    try:
+        touch_heartbeat(source=source)
+    except Exception:
+        pass
+    _ok = False
+    try:
+        _result = _watchdog_tick_inner(source)
+        _ok = True
+        return _result
+    finally:
+        if _ok:
+            try:
+                touch_heartbeat(source=source)
+            except Exception:
+                pass
+
+
+def _watchdog_tick_inner(source="watchdog"):
+    """Run one watchdog + idle-quota-guard cycle (heartbeat handled by wrapper)."""
+    cfg = load_config()
+    snap = load_snapshot(cfg)
+    auth = colab_auth_state()
+    jobs = active_jobs()
+    running = [j for j in jobs if j.get("status") in ("running", "queued", "preflight")]
+    # Item 4b: missing/idle decisions use non-relay jobs; stuck detection uses all.
+    running_local = [j for j in running if str(j.get("mode") or "").lower() != "relay"]
+    now = int(time.time())
+    actions = []
+    try:
+        _epochs_raw = snap.get("recovery_epochs") if isinstance(snap.get("recovery_epochs"), list) else []
+        _epochs = []
+        for _e in _epochs_raw:
+            try:
+                _ev = int(_e)
+            except Exception:
+                continue
+            if now - _ev <= 3600:
+                _epochs.append(_ev)
+        snap["recovery_epochs"] = _epochs
+    except Exception:
+        snap["recovery_epochs"] = []
+    try:
+        recovery_budget = int(cfg.get("recovery_budget_per_hour", 5))
+    except Exception:
+        recovery_budget = 5
+    if recovery_budget < 1:
+        recovery_budget = 1
+
+    try:
+        stuck_threshold = int(cfg.get("stuck_job_sec", DEFAULT_CONFIG["stuck_job_sec"]))
+    except Exception:
+        stuck_threshold = int(DEFAULT_CONFIG["stuck_job_sec"])
+    stuck_jobs = find_stuck_jobs(jobs, now, stuck_threshold)
+    stuck_ids = [j.get("job_id") for j in stuck_jobs if j.get("job_id")]
+    for stuck in stuck_jobs:
+        jid = stuck.get("job_id")
+        if not jid or not _safe_job_id(jid):
+            continue
+        job_file = JOBS_DIR / f"{jid}.json"
+        current = read_json(job_file, stuck)
+        if not isinstance(current, dict) or not current:
+            current = dict(stuck)
+        try:
+            last_alert_epoch = int(current.get("last_stuck_alert_epoch") or 0)
+        except Exception:
+            last_alert_epoch = 0
+        if now - last_alert_epoch < 3600:
+            continue
+        emit_alert(
+            "JOB_STUCK",
+            f"Job {jid} stuck in {stuck.get('status')} for {stuck.get('age_sec')}s",
+            {"job_id": jid, "status": stuck.get("status"), "age_sec": stuck.get("age_sec")},
+        )
+        try:
+            record_lesson(
+                "job_stuck",
+                "job stuck beyond threshold",
+                job_id=jid,
+                source="auto",
+            )
+        except Exception:
+            pass
+        current["last_stuck_alert_epoch"] = now
+        current["last_stuck_alert_at"] = now_iso()
+        try:
+            write_json_atomic(job_file, current)
+        except Exception:
+            pass
+        actions.append(f"job_stuck_alert:{jid}")
+
+    if not auth["ready"]:
+        snap["last_checked_ts"] = now
+        snap["last_status"] = "auth_required"
+        save_snapshot(snap)
+        return {
+            "ok": True,
+            "auth_required": True,
+            "actions": ["skipped_colab_check_auth_required"] + actions,
+            "running_jobs": len(running),
+            "colab_present": False,
+            "stuck_jobs": stuck_ids,
+            "heartbeat": heartbeat_status(cfg),
+            "sessions_rc": None,
+            "observed_sessions": 0,
+            "sessions_unreachable": False,
+        }
+
+    rc, out, err = run_colab(["sessions"], timeout=30)
+    sessions = parse_sessions_output(out) if rc == 0 else []
+    sname = snap.get("session_name", cfg["colab_session_name"])
+    found = next((s for s in sessions if s["name"] == sname), None)
+    sessions_unreachable = (rc != 0)
+    snap["last_checked_ts"] = now
+    snap["sessions_rc"] = rc
+    if rc == 0:
+        snap["observed_sessions"] = len(sessions)
+        snap["unnamed_sessions"] = sum(1 for s in sessions if s.get("name") == "?")
+
+    if sessions_unreachable:
+        snap["last_status"] = "sessions_unreachable"
+        try:
+            _last_unreachable_alert = int(snap.get("last_sessions_unreachable_alert_epoch") or 0)
+        except Exception:
+            _last_unreachable_alert = 0
+        if now - _last_unreachable_alert >= 3600:
+            emit_alert(
+                "COLAB_SESSIONS_UNREACHABLE",
+                f"Colab sessions check unreachable (rc={rc})",
+                {"rc": rc, "error": (err or out or "")[-500:]},
+            )
+            snap["last_sessions_unreachable_alert_epoch"] = now
+        save_snapshot(snap)
+        return {
+            "ok": True,
+            "actions": actions,
+            "running_jobs": len(running),
+            "colab_present": False,
+            "stuck_jobs": stuck_ids,
+            "heartbeat": heartbeat_status(cfg),
+            "sessions_rc": rc,
+            "observed_sessions": snap.get("observed_sessions"),
+            "sessions_unreachable": True,
+        }
+
+    if is_session_missing(snap.get("expected_active"), found, len(running_local)):
+        try:
+            _last_lost_alert = int(snap.get("last_session_lost_alert_epoch") or 0)
+        except Exception:
+            _last_lost_alert = 0
+        if now - _last_lost_alert >= 3600:
+            emit_alert("COLAB_SESSION_LOST", f"Watchdog detected missing Colab session '{sname}'", {"running_jobs": len(running_local)})
+            snap["last_session_lost_alert_epoch"] = now
+            try:
+                record_lesson(
+                    "session_lost",
+                    f"Colab session '{sname}' lost",
+                    job_id=(running_local[0].get("job_id") if running_local else None),
+                    source="auto",
+                )
+            except Exception:
+                pass
+        if _recovery_budget_exhausted(cfg, snap, now):
+            snap["last_status"] = "recovery_exhausted"
+            try:
+                _last_budget_alert = int(snap.get("last_recovery_budget_alert_epoch") or 0)
+            except Exception:
+                _last_budget_alert = 0
+            if now - _last_budget_alert >= 3600:
+                emit_alert("RECOVERY_BUDGET_EXHAUSTED",
+                           "Colab recovery budget exhausted for this hour; skipping recovery",
+                           {"budget": recovery_budget, "running_jobs": len(running_local)})
+                snap["last_recovery_budget_alert_epoch"] = now
+            save_snapshot(snap)
+            actions.append("recovery_exhausted")
+        else:
+            # No epoch append here: recover_colab debits inside (no double-count).
+            save_snapshot(snap)
+            rec = recover_colab()
+            rec_ok = rec.get("ok") if hasattr(rec, "get") else bool(rec)
+            actions.append(f"recovered_session:{rec_ok}")
+            for j in list(running_local):
+                jid = j.get("job_id")
+                if not jid:
+                    continue
+                if isinstance(j.get("checkpoint"), dict) and j.get("checkpoint"):
+                    if jid in _RESUME_INFLIGHT:
+                        actions.append(f"resumed_job_async_skipped:{jid}")
+                        continue
+                    _RESUME_INFLIGHT.add(jid)
+                    threading.Thread(target=_resume_job_async, args=(dict(j),), daemon=True).start()
+                    actions.append(f"resumed_job_async:{jid}")
+                else:
+                    if not _safe_job_id(jid):
+                        continue
+                    job_file = JOBS_DIR / f"{jid}.json"
+                    current = read_json(job_file, {})
+                    if not isinstance(current, dict) or not current:
+                        current = dict(j)
+                    current["status"] = "failed"
+                    current["error"] = "session_lost_no_checkpoint"
+                    current["failure_class"] = "session_lost"
+                    _stamp_finished(current)
+                    _stamp_updated(current)
+                    try:
+                        write_json_atomic(job_file, current)
+                    except Exception:
+                        pass
+                    emit_alert("JOB_FAILED", f"Job {jid} failed (session_lost)",
+                               {"job_id": jid, "failure_class": "session_lost", "error": "session_lost_no_checkpoint"})
+                    try:
+                        record_lesson("job_failed", "job failed (session_lost)", job_id=jid, source="auto")
+                    except Exception:
+                        pass
+                    actions.append(f"failed_no_checkpoint:{jid}")
+    elif found:
+        snap["last_checked_ts"] = now
+        snap["last_status"] = found["status"]
+        snap["last_endpoint"] = found["endpoint"]
+        save_snapshot(snap)
+        idle_limit = int(cfg.get("colab_idle_stop_sec", 300))
+        idle_for = now - int(snap.get("last_activity_ts") or now)
+        if not running_local and found["status"].upper() == "IDLE" and idle_for >= idle_limit:
+            stop_colab_session(sname, reason="idle_quota_guard")
+            actions.append(f"idle_stopped:{sname}:idle_{idle_for}s")
+    else:
+        snap["last_status"] = "not_found"
+        save_snapshot(snap)
+
+    return {
+        "ok": True,
+        "actions": actions,
+        "running_jobs": len(running),
+        "colab_present": bool(found),
+        "stuck_jobs": stuck_ids,
+        "heartbeat": heartbeat_status(cfg),
+        "sessions_rc": rc,
+        "observed_sessions": len(sessions) if rc == 0 else 0,
+        "sessions_unreachable": sessions_unreachable,
+    }
+
+
+def system_health():
+    """Return lightweight Daytona host metrics (cgroup-aware for container RAM)."""
+    try:
+        load1, load5, load15 = os.getloadavg()
+    except Exception:
+        try:
+            parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
+            load1, load5, load15 = float(parts[0]), float(parts[1]), float(parts[2])
+        except Exception:
+            load1, load5, load15 = 0.0, 0.0, 0.0
+    mem_total_mb = None
+    mem_avail_mb = None
+    cg_max = Path("/sys/fs/cgroup/memory.max")
+    cg_cur = Path("/sys/fs/cgroup/memory.current")
+    if cg_max.is_file() and cg_cur.is_file():
+        try:
+            raw_max = cg_max.read_text().strip()
+            raw_cur = int(cg_cur.read_text().strip())
+            if raw_max.isdigit():
+                tot = int(raw_max) // (1024 * 1024)
+                used = raw_cur // (1024 * 1024)
+                mem_total_mb = tot
+                mem_avail_mb = max(0, tot - used)
+        except Exception:
+            pass
+    if mem_total_mb is None:
+        mem = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, v = line.split(":", 1)
+            mem[k] = int(v.strip().split()[0]) // 1024
+        mem_total_mb = mem.get("MemTotal")
+        mem_avail_mb = mem.get("MemAvailable")
+    du = shutil.disk_usage(str(Path.home()))
+    wd_pid = None
+    _wd_candidates = [_read_pidfile_pid()]
+    try:
+        _hb = read_heartbeat()
+        if isinstance(_hb, dict):
+            _wd_candidates.append(_hb.get("watchdog_pid"))
+    except Exception:
+        pass
+    for _cand in _wd_candidates:
+        if _pid_is_watchdog(_cand):
+            wd_pid = _cand
+            break
+    return {
+        "hostname": os.uname().nodename,
+        "loadavg": [round(load1, 2), round(load5, 2), round(load15, 2)],
+        "mem_total_mb": mem_total_mb,
+        "mem_avail_mb": mem_avail_mb,
+        "disk_free_gb": round(du.free / 1e9, 2),
+        "disk_total_gb": round(du.total / 1e9, 2),
+        "watchdog_pid": wd_pid,
+        "watchdog_running": wd_pid is not None,
+    }
+
+
+def cmd_status(args):
+    cfg = load_config()
+    snap = load_snapshot(cfg)
+    auth = colab_auth_state()
+    jobs = active_jobs()
+    alerts = []
+    if ALERTS_PATH.is_file():
+        try:
+            _alert_lines = ALERTS_PATH.read_text(encoding="utf-8").splitlines()[-10:]
+        except Exception:
+            _alert_lines = []
+        for _line in _alert_lines:
+            if not _line.strip():
+                continue
+            try:
+                _parsed = json.loads(_line)
+            except Exception:
+                continue
+            if isinstance(_parsed, dict):
+                alerts.append(_parsed)
+
+    live_sessions = []
+    if auth["ready"]:
+        rc, out, _ = run_colab(["sessions"], timeout=25)
+        if rc == 0:
+            live_sessions = parse_sessions_output(out)
+
+    lessons_records = load_lessons()
+    try:
+        stuck_threshold = int(cfg.get("stuck_job_sec", DEFAULT_CONFIG["stuck_job_sec"]))
+    except Exception:
+        stuck_threshold = int(DEFAULT_CONFIG["stuck_job_sec"])
+
+    payload = {
+        "ts": now_iso(),
+        "ctl_version": CTL_VERSION,
+        "daytona": system_health(),
+        "colab_auth": auth,
+        "colab_snapshot": snap,
+        "colab_live_sessions": live_sessions,
+        "jobs_summary": {
+            "total": len(jobs),
+            "running": sum(1 for j in jobs if j.get("status") in ("running", "queued", "preflight")),
+            "completed": sum(1 for j in jobs if j.get("status") == "completed"),
+            "failed": sum(1 for j in jobs if j.get("status") == "failed"),
+            "recent": [{"job_id": j.get("job_id"), "status": j.get("status"), "workload": j.get("workload"), "checkpoint": j.get("checkpoint")} for j in jobs[-5:] if isinstance(j, dict)],
+        },
+        "recent_alerts": alerts[-5:],
+        "heartbeat": heartbeat_status(cfg),
+        "lessons_summary": {"count": len(lessons_records), "recent": lessons_records[-3:]},
+        "stuck_jobs": [
+            j.get("job_id")
+            for j in find_stuck_jobs(jobs, int(time.time()), stuck_threshold)
+            if j.get("job_id")
+        ],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        d = payload["daytona"]
+        print(f"Daytona host: {d['hostname']} | RAM avail {d['mem_avail_mb']}/{d['mem_total_mb']} MB | Disk free {d['disk_free_gb']}/{d['disk_total_gb']} GB | Watchdog: {'UP pid=' + str(d['watchdog_pid']) if d['watchdog_running'] else 'DOWN'}")
+        print(f"Colab auth: {'READY (' + str(auth['provider']) + ')' if auth['ready'] else 'AUTH_REQUIRED'}")
+        print(f"Colab snapshot: session={snap.get('session_name')} expected_active={snap.get('expected_active')} runtime={snap.get('runtime_actual')} status={snap.get('last_status')}")
+        print(f"Jobs: total={payload['jobs_summary']['total']} running={payload['jobs_summary']['running']} completed={payload['jobs_summary']['completed']}")
+
+
+def cmd_health(args):
+    """Verify configured APIs, AI models, public MCPs, and tools on Daytona."""
+    report = {"ts": now_iso(), "checks": {}}
+    for bin_name in ("python3", "uv", "node", "opencode", "agent-vault", "colab", "colab-safe", "hf-research"):
+        report["checks"][f"bin:{bin_name}"] = {"ok": bool(shutil.which(bin_name))}
+
+    endpoints = (
+        ("api:opencode", "https://api.opencode.ai", (200, 401, 404)),
+        ("api:openrouter", "https://openrouter.ai/api/v1/models", (200,)),
+        ("api:github", "https://api.github.com", (200,)),
+        ("api:colab_public", "https://colaboratory.googleapis.com", (200, 404)),
+        ("api:colab_runtime_svc", "https://colab.pa.googleapis.com", (200, 404)),
+        ("api:google_oauth2", "https://oauth2.googleapis.com", (200, 404)),
+        ("mcp:figma", "https://mcp.figma.com/mcp", (200, 400, 401, 405, 406)),
+        ("egress_probe:colab_runtime_proxy", "https://colab.googleusercontent.com", (200, 404)),
+        ("egress_probe:mcp_context7", "https://mcp.context7.com/mcp", (200, 400, 405, 406)),
+        ("egress_probe:wikipedia", "https://en.wikipedia.org/api/rest_v1/page/summary/Linux", (200,)),
+    )
+    for name, url, ok_codes in endpoints:
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "jarvis-health/1.0"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                report["checks"][name] = {"ok": r.status in ok_codes, "http": r.status, "ms": round((time.time() - t0) * 1000, 1)}
+        except urllib.error.HTTPError as e:
+            report["checks"][name] = {"ok": e.code in ok_codes, "http": e.code, "ms": round((time.time() - t0) * 1000, 1)}
+        except Exception as e:
+            report["checks"][name] = {"ok": False, "egress_blocked_or_err": str(e)}
+
+    if args.live:
+        for model in ("opencode/mimo-v2.6-flash-free", "opencode/deepseek-v4.1-flash-free"):
+            t0 = time.time()
+            try:
+                r = subprocess.run(
+                    ["opencode", "run", "-m", model, "Reply with exactly MODEL_OK"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45
+                )
+                ok = (r.returncode == 0 and "MODEL_OK" in r.stdout)
+                report["checks"][f"model:{model}"] = {"ok": ok, "rc": r.returncode, "ms": round((time.time() - t0) * 1000, 1)}
+            except Exception as e:
+                report["checks"][f"model:{model}"] = {"ok": False, "error": str(e)}
+
+    report["colab_auth"] = colab_auth_state()
+    placeholders = read_json(Path.home() / "jarvis/config/vault-placeholders.json", {})
+    report["blocked_credentials"] = {
+        k: v.get("status")
+        for k, v in placeholders.get("ai_providers", {}).items()
+        if "blocked" in str(v.get("status", ""))
+    }
+    print(json.dumps(report, indent=2))
+
+
+def cmd_healthz(args):
+    cfg = load_config()
+    checks = _healthz_checks(cfg)
+    ready = all(checks.values())
+    print(json.dumps({"checks": checks, "ready": bool(ready), "ctl_version": CTL_VERSION}, indent=2))
+    return 0 if ready else 1
+
+
+def cmd_heartbeat(args):
+    cfg = load_config()
+    if getattr(args, "touch", False):
+        touch_heartbeat(source="manual")
+        payload = heartbeat_status(cfg)
+        payload["touched"] = True
+    else:
+        payload = heartbeat_status(cfg)
+    print(json.dumps(payload, indent=2))
+    return 1 if payload.get("stale") else 0
+
+
+def _append_py_journal(record):
+    """Append one py invocation record; rotate >1MB to .1 first. Never raises.
+
+    Sync-marked: py journal shape mirrored for cloud py passthrough (B4).
+    """
+    try:
+        ensure_dirs()
+        try:
+            if PY_JOURNAL_PATH.is_file() and PY_JOURNAL_PATH.stat().st_size > 1024 * 1024:
+                rotated = PY_JOURNAL_PATH.with_name(PY_JOURNAL_PATH.name + ".1")
+                os.replace(str(PY_JOURNAL_PATH), str(rotated))
+        except Exception:
+            pass
+        with open(str(PY_JOURNAL_PATH), "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+    except Exception:
+        pass
+
+
+def _count_py_invocations():
+    """Count py journal lines (current + rotated .1), 0 when absent."""
+    total = 0
+    for _path in (PY_JOURNAL_PATH, PY_JOURNAL_PATH.with_name(PY_JOURNAL_PATH.name + ".1")):
+        try:
+            if _path.is_file():
+                total += sum(1 for _ln in _path.read_text(encoding="utf-8", errors="replace").splitlines() if _ln.strip())
+        except Exception:
+            pass
+    return total
+
+
+def cmd_doctor(args):
+    cfg = load_config()
+    checks = dict(_healthz_checks(cfg))
+    try:
+        stuck_threshold = int(cfg.get("stuck_job_sec", DEFAULT_CONFIG["stuck_job_sec"]))
+    except Exception:
+        stuck_threshold = int(DEFAULT_CONFIG["stuck_job_sec"])
+    jobs = active_jobs()
+    now = int(time.time())
+    stuck = find_stuck_jobs(jobs, now, stuck_threshold)
+    stuck_ids = [j.get("job_id") for j in stuck if j.get("job_id")]
+    failed_jobs = sum(1 for j in jobs if j.get("status") == "failed")
+    hb = heartbeat_status(cfg)
+    lessons = load_lessons()
+    profile_config_ok = bool(
+        cfg.get("daytona_sandbox_name")
+        and cfg.get("daytona_snapshot")
+        and cfg.get("never_auto_stop_daytona") is True
+        and isinstance(cfg.get("fallback_chain"), dict)
+        and cfg.get("fallback_chain")
+    )
+    try:
+        _doctor_snap = load_snapshot(cfg)
+    except Exception:
+        _doctor_snap = {}
+    if not isinstance(_doctor_snap, dict):
+        _doctor_snap = {}
+    snapshot_summary = {
+        "last_status": _doctor_snap.get("last_status"),
+        "last_checked_ts": _doctor_snap.get("last_checked_ts", 0),
+        "observed_sessions": _doctor_snap.get("observed_sessions"),
+        "unnamed_sessions": _doctor_snap.get("unnamed_sessions"),
+        "expected_active": _doctor_snap.get("expected_active", False),
+        "sessions_unreachable": _doctor_snap.get("last_status") == "sessions_unreachable",
+        "sessions_rc": _doctor_snap.get("sessions_rc"),
+        "last_endpoint": _doctor_snap.get("last_endpoint"),
+    }
+    _total_jobs = len(jobs)
+    _completed_jobs = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "completed")
+    _failed_jobs_h = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "failed")
+    _cancelled_jobs = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "cancelled")
+    _durations = []
+    for j in jobs:
+        if isinstance(j, dict) and j.get("status") == "completed":
+            try:
+                if j.get("duration_sec") is not None:
+                    _durations.append(float(j.get("duration_sec")))
+            except Exception:
+                pass
+    _durations.sort()
+    if _durations:
+        _mid = len(_durations) // 2
+        if len(_durations) % 2:
+            _median_duration = _durations[_mid]
+        else:
+            _median_duration = (_durations[_mid - 1] + _durations[_mid]) / 2.0
+    else:
+        _median_duration = None
+    _failure_counts = {}
+    for j in jobs:
+        if isinstance(j, dict) and j.get("failure_class"):
+            _fc_key = str(j.get("failure_class"))
+            _failure_counts[_fc_key] = _failure_counts.get(_fc_key, 0) + 1
+    _top_failure_classes = dict(sorted(_failure_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    _auth_required_jobs = sum(1 for j in jobs if isinstance(j, dict) and j.get("status") == "auth_required")
+    _terminal_jobs = _completed_jobs + _failed_jobs_h + _cancelled_jobs
+    _success_rate_terminal = round((_completed_jobs / _terminal_jobs), 4) if _terminal_jobs else 0.0
+    _window_jobs = [j for j in jobs if isinstance(j, dict)][-20:]
+    _window_completed = sum(1 for j in _window_jobs if isinstance(j, dict) and j.get("status") == "completed")
+    _window_durations = []
+    for j in _window_jobs:
+        if isinstance(j, dict) and j.get("status") == "completed":
+            try:
+                if j.get("duration_sec") is not None:
+                    _window_durations.append(float(j.get("duration_sec")))
+            except Exception:
+                pass
+    _window_durations.sort()
+    if _window_durations:
+        _wmid = len(_window_durations) // 2
+        if len(_window_durations) % 2:
+            _window_median = _window_durations[_wmid]
+        else:
+            _window_median = (_window_durations[_wmid - 1] + _window_durations[_wmid]) / 2.0
+    else:
+        _window_median = None
+    _window_summary = {
+        "n": len(_window_jobs),
+        "success_rate": round((_window_completed / len(_window_jobs)), 4) if _window_jobs else 0.0,
+        "median_duration_sec": _window_median,
+    }
+    _attempt_values = []
+    for j in jobs:
+        if isinstance(j, dict):
+            try:
+                _attempt_values.append(int(j.get("attempt") or 0))
+            except Exception:
+                _attempt_values.append(0)
+    _retry_recovered = 0
+    for _j, _att in zip([j for j in jobs if isinstance(j, dict)], _attempt_values):
+        if _j.get("status") == "completed" and _att > 1:
+            _retry_recovered += 1
+    history_summary = {
+        "total": _total_jobs,
+        "completed": _completed_jobs,
+        "failed": _failed_jobs_h,
+        "cancelled": _cancelled_jobs,
+        "auth_required": _auth_required_jobs,
+        "success_rate": round((_completed_jobs / _total_jobs), 4) if _total_jobs else 0.0,
+        "success_rate_terminal": _success_rate_terminal,
+        "window": _window_summary,
+        "last20": _window_summary,
+        "window_last20": _window_summary,
+        "last_20": _window_summary,
+        "attempts": {
+            "mean": round((sum(_attempt_values) / len(_attempt_values)), 4) if _attempt_values else 0.0,
+            "max": max(_attempt_values) if _attempt_values else 0,
+            "retry_recovered": _retry_recovered,
+        },
+        "py_invocations": _count_py_invocations(),
+        "median_duration_sec": _median_duration,
+        "top_failure_classes": _top_failure_classes,
+    }
+    _config_errors = cfg.get("_config_errors") or []
+    checks.update(
+        {
+            "profile_config_ok": profile_config_ok,
+            "stuck_jobs": stuck_ids,
+            "stuck_count": len(stuck_ids),
+            "failed_jobs": int(failed_jobs),
+            "heartbeat": hb,
+            "lessons": {"count": len(lessons), "recent": lessons[-3:]},
+            "snapshot": snapshot_summary,
+            "history": history_summary,
+            "config_errors": list(_config_errors),
+        }
+    )
+    critical = bool(
+        not checks["auth_ready"]
+        or not checks["disk_ok"]
+        or len(stuck_ids) > 0
+        or (hb.get("present") and hb.get("stale"))
+    )
+    degraded = bool(
+        not hb.get("present")
+        or not checks["state_writable"]
+        or not checks["config_ok"]
+        or not checks["mem_ok"]
+        or not profile_config_ok
+        or checks.get("watchdog_alive") is False
+        or checks.get("snapshot_fresh") is False
+        or bool(_config_errors)
+        or snapshot_summary.get("last_status") == "sessions_unreachable"
+    )
+    verdict = "critical" if critical else "degraded" if degraded else "ok"
+    suggestions = []
+    if not checks["auth_ready"]:
+        suggestions.append("Authorize Colab (run colab-safe whoami inside jarvis-host) before dispatching jobs.")
+    if not checks["disk_ok"]:
+        suggestions.append(f"Free disk space is at or below min_disk_free_gb={cfg.get('min_disk_free_gb', DEFAULT_CONFIG['min_disk_free_gb'])}; clear logs/caches.")
+    if stuck_ids:
+        suggestions.append(f"Investigate stuck job(s): {', '.join(stuck_ids)}.")
+    if not hb.get("present"):
+        suggestions.append("No heartbeat found; run heartbeat --touch or start the watchdog (jarvis-cloud keepalive).")
+    elif hb.get("stale"):
+        suggestions.append("Heartbeat is stale; check that the watchdog daemon is running (jarvis-cloud keepalive).")
+    if not hb.get("deadman_ping_configured"):
+        suggestions.append("Optional dead-man ping is not configured (JARVIS_DEADMAN_PING_URL unset in Agent Vault); heartbeat stays local-only until it is set.")
+    if not checks["state_writable"]:
+        suggestions.append("State directory is not writable; check JARVIS_HOME permissions.")
+    if cfg.get("never_auto_stop_daytona") is not True:
+        suggestions.append("Set never_auto_stop_daytona=true in config to protect the Daytona host.")
+    if not profile_config_ok:
+        suggestions.append("Review protected sandbox profile config (daytona_sandbox_name, daytona_snapshot, never_auto_stop_daytona, fallback_chain).")
+    if not checks["mem_ok"]:
+        suggestions.append("Available memory is low (<=256MB); consider a larger Daytona snapshot.")
+    if failed_jobs:
+        suggestions.append(f"Review {failed_jobs} failed job(s) in jobs_summary/logs before retrying.")
+    if checks.get("watchdog_alive") is False:
+        suggestions.append("Watchdog process does not appear alive (watchdog_alive=false); run jarvis-cloud keepalive to start or restart the watchdog.")
+    if checks.get("snapshot_fresh") is False:
+        suggestions.append("Colab snapshot is stale or missing (snapshot_fresh=false); run watchdog --once to refresh the snapshot.")
+    try:
+        _unnamed_sessions = int(snapshot_summary.get("unnamed_sessions", 0) or 0)
+    except Exception:
+        _unnamed_sessions = 0
+    if _unnamed_sessions > 0 and snapshot_summary.get("last_status") == "not_found":
+        suggestions.append(f"Observed {_unnamed_sessions} unnamed Colab session(s) (unnamed_sessions>0) but the named jarvis-colab session was not_found; check for a foreign/unnamed session.")
+    if not lessons:
+        suggestions.append("No lessons recorded yet; lessons will appear after failures, recoveries, or manual adds.")
+    if _config_errors:
+        suggestions.append("Fix config errors: %s" % "; ".join(str(e) for e in list(_config_errors)[:5]))
+    if snapshot_summary.get("last_status") == "sessions_unreachable":
+        suggestions.append("Colab sessions check is unreachable (sessions_unreachable); check network/egress and Colab access, then run watchdog --once.")
+    if _total_jobs > 500:
+        suggestions.append("More than 500 job records (%d); consider pruning old job records/logs (retention)." % _total_jobs)
+    payload = {"verdict": verdict, "checks": checks, "suggestions": suggestions, "ctl_version": CTL_VERSION}
+    print(json.dumps(payload, indent=2))
+    return 1 if critical else 0
+
+
+def cmd_lessons(args):
+    lessons_cmd = getattr(args, "lessons_cmd", None)
+    if lessons_cmd == "list":
+        records = load_lessons()
+        tail = getattr(args, "tail", None)
+        if tail is None:
+            returned = list(records)
+        else:
+            try:
+                tail_val = int(tail)
+            except Exception:
+                tail_val = 0
+            returned = records[-tail_val:] if tail_val > 0 else []
+        payload = {"lessons": returned, "count": len(records), "returned": len(returned)}
+        print(json.dumps(payload, indent=2))
+        return 0
+    if lessons_cmd == "add":
+        kind = args.kind
+        text = args.text
+        key_before = lesson_key(kind, str(text if text is not None else "")[:500])
+        existed = any(
+            isinstance(r, dict)
+            and ((r.get("key") or lesson_key(r.get("kind", ""), r.get("text", ""))) == key_before)
+            for r in load_lessons()
+        )
+        record = record_lesson(kind, text, job_id=getattr(args, "job", None), source="manual")
+        payload = dict(record)
+        payload["lesson"] = dict(record)
+        payload["merged"] = bool(existed)
+        print(json.dumps(payload, indent=2))
+        return 0
+    if lessons_cmd == "suggest":
+        query = getattr(args, "query", "")
+        results = suggest_lessons(load_lessons(), query, limit=getattr(args, "limit", 5))
+        payload = {"query": query, "suggestions": results, "lessons": results, "count": len(results)}
+        print(json.dumps(payload, indent=2))
+        return 0
+
+
+def _job_age_sec(job, now_epoch=None):
+    """Age of a job record in seconds from updated_epoch/updated_at, else None."""
+    if not isinstance(job, dict):
+        return None
+    if now_epoch is None:
+        now_epoch = int(time.time())
+    epoch = None
+    try:
+        if job.get("updated_epoch"):
+            epoch = int(job.get("updated_epoch"))
+    except Exception:
+        epoch = None
+    if epoch is None:
+        epoch = parse_iso_epoch(job.get("updated_at"))
+    if epoch is None:
+        return None
+    try:
+        return int(now_epoch) - int(epoch)
+    except Exception:
+        return None
+
+
+def cmd_jobs(args):
+    jobs_cmd = getattr(args, "jobs_cmd", None)
+    if jobs_cmd == "list":
+        jobs = active_jobs()
+        status_filter = getattr(args, "status", None)
+        if status_filter:
+            jobs = [j for j in jobs if isinstance(j, dict) and j.get("status") == status_filter]
+        try:
+            _limit = int(getattr(args, "limit", 50))
+        except Exception:
+            _limit = 50
+        _limit = max(1, min(500, _limit))
+        try:
+            _offset = int(getattr(args, "offset", 0))
+        except Exception:
+            _offset = 0
+        if _offset < 0:
+            _offset = 0
+        _total = len(jobs)
+        _now = int(time.time())
+        _page = jobs[_offset:_offset + _limit]
+        _projected = []
+        for _j in _page:
+            if not isinstance(_j, dict):
+                continue
+            _arts = _j.get("artifacts")
+            _projected.append({
+                "job_id": _j.get("job_id"),
+                "status": _j.get("status"),
+                "workload": _j.get("workload"),
+                "attempt": _j.get("attempt"),
+                "failure_class": _j.get("failure_class"),
+                "age_sec": _job_age_sec(_j, _now),
+                "artifacts_count": len(_arts) if isinstance(_arts, list) else 0,
+            })
+        print(json.dumps({"jobs": _projected, "count": len(_projected),
+                          "total": _total, "limit": _limit, "offset": _offset}, indent=2))
+        return 0
+    if jobs_cmd in ("show", "log"):
+        jid = getattr(args, "job_id", None)
+        if not _safe_job_id(jid):
+            print(json.dumps({"ok": False, "error": "invalid_job_id: %s" % (jid,)}, indent=2))
+            return 1
+        job_path = JOBS_DIR / ("%s.json" % jid)
+        if jobs_cmd == "show":
+            if not job_path.is_file():
+                print(json.dumps({"ok": False, "error": "job not found: %s" % jid}, indent=2))
+                return 1
+            job = read_json(job_path, {})
+            print(json.dumps(job if isinstance(job, dict) else {"job_id": jid}, indent=2))
+            return 0
+        # Canonical log path only; any recorded log_path is ignored (traversal-safe).
+        log_path = LOGS_DIR / ("%s.log" % jid)
+        if not job_path.is_file() and not log_path.is_file():
+            print(json.dumps({"ok": False, "error": "job not found: %s" % jid}, indent=2))
+            return 1
+        try:
+            _n = int(getattr(args, "lines", 200))
+        except Exception:
+            _n = 200
+        try:
+            _max_bytes = int(getattr(args, "max_bytes", 65536))
+        except Exception:
+            _max_bytes = 65536
+        _max_bytes = max(1024, min(1048576, _max_bytes))
+        lines = []
+        if log_path.is_file():
+            try:
+                _size = log_path.stat().st_size
+                with open(str(log_path), "rb") as _lf:
+                    _lf.seek(max(0, _size - _max_bytes))
+                    _tail = _lf.read().decode("utf-8", errors="replace")
+                _all = _tail.splitlines()
+            except Exception:
+                _all = []
+            lines = _all[-_n:] if _n > 0 else []
+        print(json.dumps({"job_id": jid, "lines": lines, "log_path": str(log_path)}, indent=2))
+        return 0
+
+
+def cmd_prune(args):
+    try:
+        days = int(getattr(args, "days", 30))
+    except Exception:
+        print(json.dumps({"ok": False, "error": "days must be >= 1"}, indent=2))
+        return 1
+    if days < 1:
+        print(json.dumps({"ok": False, "error": "days must be >= 1"}, indent=2))
+        return 1
+    payload = prune_jobs(days * 86400, apply=bool(getattr(args, "apply", False)))
+    payload["ok"] = True
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _clamp_rc(rc):
+    try:
+        value = int(rc)
+    except Exception:
+        return 1
+    if value < 0:
+        return 1
+    return min(value, 255)
+
+
+def cmd_py(args):
+    """One-shot Colab python: ensure session, run temp file (no wrap, no job record).
+
+    Journals every invocation to state/py-journal.jsonl (doctor counts them).
+    """
+    cfg = load_config()
+    code = getattr(args, "code", "") or ""
+    runtime = getattr(args, "runtime", None) or "cpu"
+    try:
+        timeout = int(getattr(args, "timeout", 300))
+    except Exception:
+        timeout = 300
+    _t0 = time.time()
+    _code_sha = hashlib.sha256(str(code).encode("utf-8")).hexdigest()[:12]
+
+    def _journal(rc_val):
+        _append_py_journal({
+            "ts": now_iso(), "epoch": int(time.time()),
+            "code_sha256": _code_sha, "rc": rc_val,
+            "duration_sec": round(time.time() - _t0, 3), "runtime": runtime,
+        })
+
+    ensured = ensure_colab_session(runtime=runtime)
+    if not ensured.get("ok"):
+        _fc = ensured.get("failure_class") or _ensure_failure_class(ensured.get("error") or "")
+        payload = {"ok": False, "rc": 1, "stdout": "", "stderr": str(ensured.get("error") or ""),
+                   "failure_class": _fc, "runtime": runtime}
+        _journal(1)
+        print(json.dumps(payload, indent=2))
+        return 1
+    sname = cfg.get("colab_session_name", "jarvis-colab")
+    tmp_script = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(str(code))
+            tmp_script = tf.name
+        rc, out, err = run_colab(["exec", "-s", sname, "-f", tmp_script], timeout=timeout)
+    finally:
+        if tmp_script and os.path.exists(tmp_script):
+            try:
+                os.unlink(tmp_script)
+            except Exception:
+                pass
+    _journal(rc)
+    payload = {"ok": rc == 0, "rc": rc, "stdout": out, "stderr": err, "runtime": runtime}
+    print(json.dumps(payload, indent=2))
+    return _clamp_rc(rc)
+
+
+def cmd_drill(args):
+    offline = bool(getattr(args, "offline", False))
+    mode = "offline" if offline else "online"
+    checks = {}
+    now = 1700000000
+
+    age_fresh = heartbeat_age(now, now - 10)
+    checks["heartbeat_fresh"] = {
+        "ok": bool(age_fresh == 10 and not is_heartbeat_stale(age_fresh, 180)),
+        "detail": f"age_sec={age_fresh} threshold_sec=180",
+    }
+    age_stale = heartbeat_age(now, now - 999)
+    checks["heartbeat_stale"] = {
+        "ok": bool(age_stale == 999 and is_heartbeat_stale(age_stale, 180)),
+        "detail": f"age_sec={age_stale} threshold_sec=180",
+    }
+
+    stuck_fixture = [
+        {"job_id": "stuck-job", "status": "running", "updated_epoch": now - 7200},
+        {"job_id": "fresh-job", "status": "running", "updated_epoch": now - 10},
+        {"job_id": "old-failed", "status": "failed", "updated_epoch": now - 7200},
+        {"job_id": "bad-ts", "status": "queued", "updated_at": "not-a-time"},
+    ]
+    stuck_found = find_stuck_jobs(stuck_fixture, now, 3600)
+    stuck_ids = [j.get("job_id") for j in stuck_found]
+    checks["stuck_detection"] = {
+        "ok": bool(stuck_ids == ["stuck-job"] and stuck_found and stuck_found[0].get("age_sec") == 7200),
+        "detail": f"stuck={stuck_ids}",
+    }
+
+    rec1 = {"kind": "job_failed", "text": "  Colab   Session LOST ", "count": 1, "ts": now_iso(), "epoch": now, "job_id": "job-1", "source": "auto"}
+    records1, merged1 = merge_lesson([], rec1)
+    rec2 = {"kind": "job_failed", "text": "colab session lost", "count": 1, "ts": now_iso(), "epoch": now + 10, "job_id": "job-2", "source": "auto"}
+    records2, merged2 = merge_lesson(records1, rec2)
+    dedup_ok = bool(
+        not merged1
+        and merged2
+        and len(records2) == 1
+        and records2[0].get("count") == 2
+        and records2[0].get("job_id") == "job-2"
+    )
+    checks["lesson_dedup"] = {
+        "ok": dedup_ok,
+        "detail": f"count={records2[0].get('count') if records2 else None} merged={merged2}",
+    }
+
+    suggest_records = [
+        {"kind": "job_failed", "text": "Colab session lost during exec", "count": 3, "epoch": now + 2, "ts": now_iso(), "job_id": "job-9"},
+        {"kind": "other", "text": "disk full on host", "count": 5, "epoch": now + 3, "ts": now_iso(), "job_id": None},
+        {"kind": "colab_recovered", "text": "Colab session recovered", "count": 1, "epoch": now + 1, "ts": now_iso(), "job_id": None},
+    ]
+    suggested = suggest_lessons(suggest_records, "colab session lost", limit=5)
+    checks["lesson_suggest"] = {
+        "ok": bool(suggested and suggested[0].get("text") == "Colab session lost during exec"),
+        "detail": f"top={suggested[0].get('text') if suggested else None}",
+    }
+
+    session_ok = bool(
+        is_session_missing(True, None, 0) is True
+        and is_session_missing(False, None, 0) is False
+        and is_session_missing(False, {"name": "s"}, 2) is False
+        and is_session_missing(False, None, 2) is True
+        and is_session_missing(True, {"name": "s"}, 0) is False
+    )
+    checks["session_missing"] = {"ok": session_ok, "detail": "expected_active/found/running_count table"}
+
+    if not offline:
+        auth = colab_auth_state()
+        checks["auth_ready"] = {
+            "ok": bool(auth.get("ready")),
+            "detail": str(auth.get("provider") or "auth_required"),
+        }
+        if auth.get("ready"):
+            rc, out, _err = run_colab(["sessions"], timeout=30)
+            sessions = parse_sessions_output(out) if rc == 0 else []
+            checks["sessions_reachable"] = {
+                "ok": bool(rc == 0),
+                "detail": f"rc={rc} sessions={len(sessions)}",
+            }
+        else:
+            checks["sessions_reachable"] = {"ok": False, "detail": "auth_required"}
+
+    ok = all(bool(c.get("ok")) for c in checks.values())
+    payload = {"mode": mode, "checks": checks, "ok": bool(ok)}
+    print(json.dumps(payload, indent=2))
+    return 0 if ok else 1
+
+
+def main():
+    ensure_dirs()
+    p = argparse.ArgumentParser(prog="jarvis-ctl")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_st = sub.add_parser("status", help="print host/session/job status summary")
+    sp_st.add_argument("--json", action="store_true", help="print JSON payload")
+
+    sp_rt = sub.add_parser("select-runtime", help="show runtime selection for a workload")
+    sp_rt.add_argument("--workload", default="auto",
+                       help="auto|cpu|high-mem|t4|l4|a100|tpu|gpu|ram|light")
+    sp_rt.add_argument("--script", default=None)
+
+    sp_start = sub.add_parser("start", help="ensure/start the Colab session")
+    sp_start.add_argument("--session", default=None, help="session name (default: config)")
+    sp_start.add_argument("--runtime", default="cpu", help="requested runtime workload")
+
+    sp_stop = sub.add_parser("stop", help="stop the Colab session (never Daytona)")
+    sp_stop.add_argument("--session", default=None, help="session name (default: config)")
+    sp_stop.add_argument("--reason", default="manual_stop", help="stop reason recorded in snapshot")
+
+    sub.add_parser("recover", help="recover Colab session from snapshot (forced budget bypass)")
+
+    sp_disp = sub.add_parser("dispatch", description="Dispatch a script to Colab with checkpointing/retries.",
+                             help="dispatch a script to Colab")
+    sp_disp.add_argument("script", help="path to python script")
+    sp_disp.add_argument("--workload", default="auto",
+                         help="auto|cpu|high-mem|t4|l4|a100|tpu|gpu|ram|light")
+    sp_disp.add_argument("--job-id", default=None, help="explicit job id (validated)")
+    sp_disp.add_argument("--resume", action="store_true", help="resume from saved checkpoint")
+    sp_disp.add_argument("--simulate-drop", action="store_true",
+                         help="test-only: simulate a dropped Colab session on attempt 1")
+
+    sp_wd = sub.add_parser("watchdog", description="Watchdog tick or daemon (singleton flock).",
+                           help="watchdog tick/daemon")
+    sp_wd.add_argument("--once", action="store_true", help="run one tick (heartbeat source=once)")
+    sp_wd.add_argument("--daemon", action="store_true", help="run daemon loop (heartbeat source=watchdog)")
+    sp_wd.add_argument("--interval", type=int, default=None,
+                       help="seconds between ticks (default: config watchdog_interval_sec)")
+
+    sp_hl = sub.add_parser("health", help="probe local bins, public endpoints, and (with --live) models")
+    sp_hl.add_argument("--live", action="store_true", help="also probe live AI model endpoints")
+
+    sp_al = sub.add_parser("alerts", help="print recent alerts (tail<=0 prints nothing)")
+    sp_al.add_argument("--tail", type=int, default=20, help="number of alert lines (<=0: none)")
+
+    sp_hz = sub.add_parser("healthz", help="readiness checks (exit 0 iff ready)")
+    sp_hz.add_argument("--json", action="store_true", help="print JSON payload")
+
+    sp_hb = sub.add_parser("heartbeat", description="Check heartbeat freshness or touch it.",
+                           help="heartbeat check/touch")
+    hb_group = sp_hb.add_mutually_exclusive_group()
+    hb_group.add_argument("--touch", action="store_true",
+                          help="write heartbeat.json now (side effect; source=manual, never stamps ephemeral pid)")
+    hb_group.add_argument("--check", action="store_true", help="report freshness (default)")
+    sp_hb.add_argument("--json", action="store_true")
+
+    sp_doc = sub.add_parser("doctor")
+    sp_doc.add_argument("--json", action="store_true")
+
+    sp_lessons = sub.add_parser("lessons")
+    lessons_sub = sp_lessons.add_subparsers(dest="lessons_cmd", required=True)
+    sp_lessons_list = lessons_sub.add_parser("list")
+    sp_lessons_list.add_argument("--tail", type=int, default=None)
+    sp_lessons_list.add_argument("--json", action="store_true")
+    sp_lessons_add = lessons_sub.add_parser("add")
+    sp_lessons_add.add_argument("--kind", required=True)
+    sp_lessons_add.add_argument("--text", required=True)
+    sp_lessons_add.add_argument("--job", "--job-id", dest="job", default=None)
+    sp_lessons_add.add_argument("--json", action="store_true")
+    sp_lessons_suggest = lessons_sub.add_parser("suggest")
+    sp_lessons_suggest.add_argument("--for", "--query", dest="query", required=True)
+    sp_lessons_suggest.add_argument("--limit", type=int, default=5)
+    sp_lessons_suggest.add_argument("--json", action="store_true")
+
+    sp_drill = sub.add_parser("drill")
+    sp_drill.add_argument("--offline", action="store_true")
+    sp_drill.add_argument("--json", action="store_true")
+
+    sp_jobs = sub.add_parser("jobs", description="List/show/log tracked jobs.", help="list, show or log jobs")
+    jobs_sub = sp_jobs.add_subparsers(dest="jobs_cmd", required=True)
+    sp_jobs_list = jobs_sub.add_parser("list", help="list jobs (summary projection)")
+    sp_jobs_list.add_argument("--status", default=None, help="filter by status (e.g. running, failed)")
+    sp_jobs_list.add_argument("--limit", type=int, default=50, help="max jobs to return (clamped 1..500, default 50)")
+    sp_jobs_list.add_argument("--offset", type=int, default=0, help="jobs to skip (default 0)")
+    sp_jobs_list.add_argument("--json", action="store_true")
+    sp_jobs_show = jobs_sub.add_parser("show", help="show one job record")
+    sp_jobs_show.add_argument("job_id", help="job id")
+    sp_jobs_show.add_argument("--json", action="store_true", help="accepted, no-op (output is always JSON)")
+    sp_jobs_log = jobs_sub.add_parser("log", help="show tail of a job log")
+    sp_jobs_log.add_argument("job_id", help="job id")
+    sp_jobs_log.add_argument("--lines", type=int, default=200, help="number of log lines to return")
+    sp_jobs_log.add_argument("--max-bytes", type=int, default=65536,
+                             help="seek-tail byte cap before line slicing (clamped 1024..1048576, default 65536)")
+    sp_jobs_log.add_argument("--json", action="store_true", help="accepted, no-op (output is always JSON)")
+
+    sp_prune = sub.add_parser("prune", description="List or delete old terminal job records and logs.",
+                              help="list (dry-run) or delete old terminal jobs")
+    sp_prune.add_argument("--days", type=int, default=30, help="delete terminal jobs older than this many days (default 30)")
+    sp_prune.add_argument("--apply", action="store_true", help="actually delete files (default: dry-run)")
+    sp_prune.add_argument("--json", action="store_true", help="accepted, no-op (output is always JSON)")
+
+    sp_py = sub.add_parser("py", description="One-shot python on Colab (no job record, no checkpoint wrap).",
+                           help="run one-shot python on Colab")
+    sp_py.add_argument("--code", required=True, help="python code to execute on Colab")
+    sp_py.add_argument("--timeout", type=int, default=300, help="exec timeout seconds (default 300)")
+    sp_py.add_argument("--runtime", default="cpu", help="requested runtime workload (default cpu)")
+    sp_py.add_argument("--json", action="store_true", help="accepted, no-op (output is always JSON)")
+
+    args = p.parse_args()
+    if args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "select-runtime":
+        print(json.dumps(select_runtime(args.workload, args.script), indent=2))
+    elif args.cmd == "start":
+        _payload = ensure_colab_session(args.session, args.runtime)
+        print(json.dumps(_payload, indent=2))
+        sys.exit(0 if _payload.get("ok") else 1)
+    elif args.cmd == "stop":
+        _payload = stop_colab_session(args.session, args.reason)
+        print(json.dumps(_payload, indent=2))
+        sys.exit(0 if _payload.get("ok") else 1)
+    elif args.cmd == "recover":
+        _payload = recover_colab(force=True)
+        print(json.dumps(_payload, indent=2))
+        sys.exit(0 if _payload.get("ok") else 1)
+    elif args.cmd == "dispatch":
+        res = dispatch_job(args.script, args.workload, args.job_id, args.resume, args.simulate_drop)
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("ok") else 1)
+    elif args.cmd == "watchdog":
+        if args.daemon:
+            lock_handle = _acquire_watchdog_lock()
+            if lock_handle is None:
+                print(json.dumps({"ok": False, "error": "watchdog already running (watchdog.lock held)"}, indent=2), file=sys.stderr)
+                sys.exit(1)
+            WATCHDOG_PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            _cfg = load_config()
+            try:
+                _cfg_interval = int(_cfg.get("watchdog_interval_sec", 60))
+            except Exception:
+                _cfg_interval = 60
+            interval = args.interval if getattr(args, "interval", None) is not None else _cfg_interval
+            while True:
+                try:
+                    watchdog_tick(source="watchdog")
+                except Exception as exc:
+                    emit_alert("WATCHDOG_ERROR", str(exc))
+                time.sleep(max(10, interval))
+        else:
+            if _acquire_watchdog_lock() is None:
+                print(json.dumps({"skipped": "tick_already_running"}, indent=2))
+                sys.exit(0)
+            print(json.dumps(watchdog_tick(source="once"), indent=2))
+    elif args.cmd == "health":
+        cmd_health(args)
+    elif args.cmd == "healthz":
+        sys.exit(cmd_healthz(args))
+    elif args.cmd == "heartbeat":
+        sys.exit(cmd_heartbeat(args))
+    elif args.cmd == "doctor":
+        sys.exit(cmd_doctor(args))
+    elif args.cmd == "lessons":
+        sys.exit(cmd_lessons(args))
+    elif args.cmd == "drill":
+        sys.exit(cmd_drill(args))
+    elif args.cmd == "jobs":
+        sys.exit(cmd_jobs(args))
+    elif args.cmd == "prune":
+        sys.exit(cmd_prune(args))
+    elif args.cmd == "py":
+        sys.exit(cmd_py(args))
+    elif args.cmd == "alerts":
+        if args.tail and args.tail > 0 and ALERTS_PATH.is_file():
+            lines = ALERTS_PATH.read_text(encoding="utf-8").splitlines()[-args.tail:]
+            for l in lines:
+                print(l)
+
+
+if __name__ == "__main__":
+    main()

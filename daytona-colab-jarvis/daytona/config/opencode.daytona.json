@@ -1,0 +1,125 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "bansos": {
+      "name": "Bansos Gratis",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://bansos.gratis/v1",
+        "apiKey": "{env:BANSOS_API_KEY}",
+        "headerTimeout": 30000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "qwen4-max": {"name": "Qwen4 Max (Bansos)"},
+        "glm-5.4": {"name": "GLM-5.4 (Bansos)"},
+        "gemini-4-carbon": {"name": "Gemini 4 Carbon (Bansos)"},
+        "minimax-m4": {"name": "MiniMax M4 (Bansos)"},
+        "gpt-6.2-sol": {"name": "GPT-6.2 Sol (Bansos)"},
+        "claude-fable-5.2": {"name": "Claude Fable 5.2 (Bansos)"},
+        "claude-opus-5.5": {"name": "Claude Opus 5.5 (Bansos)"},
+        "kimi-k3.1-pro": {"name": "Kimi K3.1 Pro (Bansos)"}
+      }
+    },
+    "malibu": {
+      "name": "Malibu",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.malibu.tech/v1",
+        "apiKey": "{env:MALIBU_API_KEY}",
+        "headerTimeout": 30000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2": {"name": "GLM-5.3-Flash-UNCENSORED"},
+        "mlx-community/Llama-3.2-3B-Instruct-4bit": {"name": "Llama-3.2-3B-Instruct-4bit"},
+        "mlx-community/Qwen3-8B-4bit": {"name": "Qwen3-8B-4bit"}
+      }
+    },
+    "openrouter": {
+      "name": "OpenRouter",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://openrouter.ai/api/v1",
+        "apiKey": "{env:OPENROUTER_API_KEY}",
+        "headerTimeout": 30000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "nvidia/nemotron-3.5-lightning:free": {"name": "Nemotron 3.5 Lightning Free"}
+      }
+    },
+    "xkiro": {
+      "name": "xkiro (upstream 521 unverified)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.xkiro.com/v1",
+        "apiKey": "{env:XKIRO_API_KEY}",
+        "headerTimeout": 30000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "qwen/qwen3.7-flash:free": {"name": "Qwen 3.7 Flash Free (xkiro)", "disabled": true}
+      }
+    },
+    "tokenrouter": {
+      "name": "tokenrouter (phone-local 127.0.0.1:8788)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8788/v1",
+        "apiKey": "{env:TOKENROUTER_API_KEY}",
+        "headerTimeout": 30000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1017-free": {"name": "DeepSeek V4.1 Flash Free (tokenrouter)", "disabled": true}
+      }
+    },
+    "fortytwo": {
+      "name": "fortytwo (phone-local 127.0.0.1:8789)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8789/v1",
+        "apiKey": "{env:FORTYTWO_API_KEY}",
+        "headerTimeout": 30000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1017:free": {"name": "DeepSeek V4.1 Flash Free (fortytwo)", "disabled": true}
+      }
+    }
+  },
+  "mcp": {
+    "context7": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp",
+      "enabled": true,
+      "timeout": 30000
+    },
+    "figma": {
+      "type": "remote",
+      "url": "https://mcp.figma.com/mcp",
+      "enabled": true,
+      "timeout": 30000
+    },
+    "android_automation_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/android", "enabled": false},
+    "browser_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/browser", "enabled": false},
+    "custom_plugin_developer_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/extension_developer", "enabled": false},
+    "jarvis_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/jarvis", "enabled": false},
+    "language_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/language", "enabled": false},
+    "mini_app_developer_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/mini_app_developer", "enabled": false},
+    "network_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/network", "enabled": false},
+    "notes_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/notes", "enabled": false},
+    "pet_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/pet", "enabled": false},
+    "terminal_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/terminal", "enabled": false},
+    "theme_mcp": {"type": "remote", "url": "http://127.0.0.1:8767/theme", "enabled": false},
+    "google_flow_mcp": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=google-flow", "enabled": false},
+    "extension_2d-video-editing-studio": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=2d-video-editing-studio", "enabled": false},
+    "extension_blender-forge": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=blender-forge", "enabled": false},
+    "extension_deepx-google-flow": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=deepx-google-flow", "enabled": false},
+    "extension_facebook-automation": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=facebook-automation", "enabled": false},
+    "extension_meta-suite-automation": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=meta-suite-automation", "enabled": false},
+    "extension_youtube-automation": {"type": "remote", "url": "http://127.0.0.1:8867/mcp?extension=youtube-automation", "enabled": false},
+    "rea": {"type": "local", "command": ["rea-mcp"], "enabled": false}
+  }
+}

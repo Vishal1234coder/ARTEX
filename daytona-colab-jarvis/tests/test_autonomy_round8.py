@@ -171,6 +171,18 @@ class _CtlRound8TestCase(unittest.TestCase):
 
 
 class TestFiniteValidationRound8(_CtlRound8TestCase):
+    def test_session_lost_grace_helper(self):
+        self.require = lambda *n: [self.assertTrue(hasattr(self.ctl, x)) for x in n]
+        self.require("_session_lost_grace_active")
+        now = 1700000000
+        young = {"started_epoch": now - 10}
+        self.assertTrue(self.ctl._session_lost_grace_active(young, now))
+        old = {"started_epoch": now - 3600, "updated_epoch": now - 3600}
+        self.assertFalse(self.ctl._session_lost_grace_active(old, now))
+        self.assertFalse(self.ctl._session_lost_grace_active({}, now))
+        self.assertFalse(self.ctl._session_lost_grace_active({"started_epoch": now + 60}, now))
+        iso_young = {"started_at": "2023-11-14T22:13:10Z"}  # now-10 approx
+        self.assertTrue(self.ctl._session_lost_grace_active(iso_young, now + 10))
     def _write_config_text(self, text):
         cfg_path = Path(self.ctl.CONFIG_PATH)
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -331,6 +343,25 @@ class TestDetachWaitRound8(_CloudRound8TestCase):
         data = json.loads(out)
         self.assertTrue(data.get("timed_out"))
         self.assertEqual(data.get("status"), "running")
+
+    def test_wait_failed_then_completed_recovers(self):
+        # Watchdog-written intermediate failed/session_lost (later overwritten
+        # by the dispatch's final write) must not end the wait early.
+        r1 = {"result": json.dumps({"job_id": "job-w8", "status": "failed",
+                                    "failure_class": "session_lost"}), "exitCode": 0}
+        r2 = {"result": json.dumps({"job_id": "job-w8", "status": "completed"}), "exitCode": 0}
+        code, out = self._run_wait([r1, r2])
+        self.assertEqual(code, 0, "out=%r" % (out,))
+        self.assertEqual(json.loads(out).get("status"), "completed")
+
+    def test_wait_failed_twice_confirmed_exits_one(self):
+        r1 = {"result": json.dumps({"job_id": "job-w8", "status": "failed"}), "exitCode": 0}
+        code, out = self._run_wait([r1, dict(r1)])
+        self.assertEqual(code, 1)
+        data = json.loads(out)
+        self.assertEqual(data.get("status"), "failed")
+        self.assertEqual(data.get("polls"), 2)
+        self.assertFalse(data.get("timed_out"))
 
     def test_wait_invalid_job_id_refused(self):
         self.require_cloud("cmd_wait")

@@ -540,7 +540,9 @@ non-finite values elsewhere in config parsing, synchronous-only dispatch
   for the 5m guard automation tick (automation wiring is lead/owner-side).
 - [x] phone-doctor relay drift check (deployed vs repo sha256, WARN-only).
 - [x] Global: shared-context §9 + unified `jarvis-cloud` skill synced to all
-  agents (see ~/.config/antigem/AGENT_TOOLS_CONTEXT.md). Tests 185/185.
+  agents (see ~/.config/antigem/AGENT_TOOLS_CONTEXT.md). Plus live-soak
+  findings fixed same day (120s session-lost grace + wait failed-confirm).
+  Tests 188/188.
 
 ### A6 contract (jarvis-ctl ONLY)
 1. Pure `select_prunable_jobs(jobs, now_epoch, max_age_sec) -> list`: terminal statuses

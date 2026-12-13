@@ -390,7 +390,14 @@ class TestWatchdogRound3(_CtlRound3TestCase):
 
     def test_checkpointless_running_fails_session_lost(self):
         self._seed_snapshot(expected_active=True, recovery_epochs=[])
-        self._seed_job("job-r3-nockpt", status="running", checkpoint={})
+        # Age the job past the 120s session-lost grace (R8): a just-started
+        # checkpointless job is deferred one tick (ensure-in-flight race);
+        # an hour-old running job with a missing session terminal-fails.
+        _old = int(time.time()) - 3600
+        self._seed_job("job-r3-nockpt", status="running", checkpoint={},
+                       started_epoch=_old, created_epoch=_old,
+                       created_at=_iso(_old), updated_at=_iso(_old),
+                       updated_epoch=_old)
         with mock.patch.object(self.ctl, "run_colab", return_value=(0, "", "")), \
                 mock.patch.object(self.ctl, "recover_colab",
                                   return_value={"ok": True, "snapshot": {}, "session": {}}), \

@@ -315,6 +315,40 @@ def find_stuck_jobs(jobs, now_epoch, threshold_sec):
     return stuck
 
 
+def _session_lost_grace_active(job, now_epoch, grace_sec=120):
+    """True if the job started/was updated <grace_sec ago (ensure-in-flight race).
+
+    A watchdog tick can observe 'named session missing' while a dispatch's
+    ensure_colab_session is still creating the session; terminal-failing a
+    just-started checkpointless job there races the in-flight dispatch
+    (which later overwrites the record). Defer by one tick instead.
+    """
+    if not isinstance(job, dict):
+        return False
+    try:
+        now = int(now_epoch)
+    except Exception:
+        return False
+    try:
+        grace = int(grace_sec)
+    except Exception:
+        grace = 120
+    base = None
+    for _k in ("started_epoch", "updated_epoch", "created_epoch"):
+        _v = job.get(_k)
+        if _v:
+            try:
+                base = int(_v)
+                break
+            except Exception:
+                continue
+    if base is None:
+        base = parse_iso_epoch(job.get("started_at") or job.get("updated_at") or job.get("created_at"))
+    if base is None:
+        return False
+    return 0 <= (now - base) < grace
+
+
 def lesson_key(kind, text):
     """SHA256 hex of kind + whitespace-collapsed, lowercased text."""
     normalized = " ".join(str(text or "").strip().lower().split())
@@ -2174,6 +2208,9 @@ def _watchdog_tick_inner(source="watchdog"):
                     current = read_json(job_file, {})
                     if not isinstance(current, dict) or not current:
                         current = dict(j)
+                    if _session_lost_grace_active(current, now):
+                        actions.append(f"session_lost_grace:{jid}")
+                        continue
                     current["status"] = "failed"
                     current["error"] = "session_lost_no_checkpoint"
                     current["failure_class"] = "session_lost"

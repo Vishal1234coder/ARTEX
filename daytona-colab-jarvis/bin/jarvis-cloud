@@ -1713,6 +1713,7 @@ def cmd_wait(args):
     cmd = "PATH=$HOME/.local/bin:$PATH " + shlex.join(["jarvis-ctl", "jobs", "show", job_id, "--json"])
     polls = 0
     last_job = {}
+    _fail_confirmed = False
     start = time.monotonic()
     while True:
         polls += 1
@@ -1732,9 +1733,21 @@ def cmd_wait(args):
         status = last_job.get("status") if isinstance(last_job, dict) else None
         elapsed = int(time.monotonic() - start)
         if status in _WAIT_TERMINAL_STATUSES:
+            if status == "failed" and not _fail_confirmed:
+                # The watchdog can write an intermediate failed/session_lost
+                # record that the in-flight dispatch later overwrites with
+                # its final state; confirm 'failed' with one more poll.
+                _fail_confirmed = True
+                if time.monotonic() - start >= timeout_sec:
+                    print(json.dumps({"job_id": job_id, "status": status, "timed_out": True,
+                                      "polls": polls, "elapsed_sec": elapsed, "job": last_job}, indent=2))
+                    sys.exit(1)
+                time.sleep(interval_sec)
+                continue
             print(json.dumps({"job_id": job_id, "status": status, "timed_out": False,
                               "polls": polls, "elapsed_sec": elapsed, "job": last_job}, indent=2))
             sys.exit(0 if status == "completed" else 1)
+        _fail_confirmed = False
         if time.monotonic() - start >= timeout_sec:
             print(json.dumps({"job_id": job_id, "status": status, "timed_out": True,
                               "polls": polls, "elapsed_sec": elapsed, "job": last_job}, indent=2))

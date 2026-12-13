@@ -512,10 +512,15 @@ for lessons unchanged; prune is operator-invoked, dry-run by default.
   doctor ok / healthz ready=true / briefing rc0 / prune dry-run rc0 /
   quota guards verified live (nan invalid rc1, balance 0.0<5 rc1) ->
   backup post-egm-r3fix-20261213 (LATEST). Tests 165/165.
-- [ ] Still user-owned: dead-man ping URL (Agent Vault); Colab paid balance
-  decision; ARTEX restart (blocked: no built binary, no webui dist, no PG
-  binaries in PATH — full build+PG setup required; was killed at user
-  request 2026-12-13, not rebuilt).
+- [x] Colab tier decision (2026-12-13, user): **use free tier** — balance
+  stays 0.00 CU, `JARVIS_MIN_BALANCE_CU` stays unset (brake would refuse
+  everything at balance 0); reliability comes from checkpoint/resume,
+  idle-stop, and the hourly soak. Free-tier sessions remain terminable
+  without warning (accepted).
+- [ ] Still user-owned: dead-man ping URL (Agent Vault); ARTEX restart
+  (blocked: no built binary, no webui dist, no PG binaries in PATH — full
+  build+PG setup required; was killed at user request 2026-12-13, not
+  rebuilt).
 
 ---
 

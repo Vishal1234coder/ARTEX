@@ -576,6 +576,8 @@ def _nat64_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
                             nums = [int(x) for x in parts]
                         except ValueError:
                             continue
+                        if any(not (0 <= n <= 255) for n in nums):
+                            continue
                         hi = (nums[0] << 8) | nums[1]
                         lo = (nums[2] << 8) | nums[3]
                         extra.append(

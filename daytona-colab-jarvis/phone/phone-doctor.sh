@@ -6,6 +6,8 @@
 #   3) deviceidle whitelist contains ai.antigem
 #   4) accessibility: enabled-list setting contains the AntiGem component
 #      AND dumpsys shows the "AntiGem Android Automation" service bound.
+#   5) relay agent drift (WARN-only): deployed ~/colab-relay/phone_relay.py
+#      sha256 vs the repo copy relay/phone_relay.py; mismatch/missing warns.
 # Auto-fix ONLY the accessibility setting when it is missing/incomplete:
 # appends the component preserving any existing entries, sets
 # accessibility_enabled=1, then re-verifies the setting by exact-member
@@ -17,7 +19,8 @@
 # instance logs and skips with exit 0. Log rotates to .1 at 1MB.
 # Log: ~/jarvis-phone/phone-doctor.log
 # Exit: number of unfixed failures (0 = all pass).
-# Env overrides (testing): SU_BIN (default absolute su on this device).
+# Env overrides (testing): SU_BIN (default absolute su on this device),
+# REPO_RELAY_FILE / DEPLOYED_RELAY_FILE (relay drift check paths).
 set -u
 LOG="$HOME/jarvis-phone/phone-doctor.log"
 COMPONENT="ai.antigem/ai.antigem.data.automation.AutomationAccessibilityService"
@@ -162,6 +165,23 @@ elif [ "$SETTING_OK" -eq 1 ] && [ "$ENABLED_VAL" = "1" ] && [ "$BOUND_OK" -ne 1 
 else
   log "FAIL accessibility: setting_ok=$SETTING_OK enabled=$ENABLED_VAL bound=$BOUND_OK (expected exact component member in setting + component bound in dumpsys)"
   failures=$((failures + 1))
+fi
+
+# 5) relay agent drift: deployed agent vs repo copy (WARN-only, never a failure)
+REPO_RELAY="${REPO_RELAY_FILE:-$HOME/projects/ARTEX/daytona-colab-jarvis/relay/phone_relay.py}"
+DEPLOYED_RELAY="${DEPLOYED_RELAY_FILE:-$HOME/colab-relay/phone_relay.py}"
+relay_hash12() { sha256sum "$1" 2>/dev/null | cut -c1-12; }
+if [ -f "$DEPLOYED_RELAY" ] && [ -f "$REPO_RELAY" ]; then
+  _dh="$(relay_hash12 "$DEPLOYED_RELAY")"; _rh="$(relay_hash12 "$REPO_RELAY")"
+  if [ -n "$_dh" ] && [ "$_dh" = "$_rh" ]; then
+    log "PASS relay: deployed phone_relay.py matches repo copy (sha256:$_dh)"
+  else
+    log "WARN relay: deployed phone_relay.py differs from repo copy (deployed=$_dh repo=$_rh); redeploy from relay/phone_relay.py if unintended"
+  fi
+elif [ -f "$DEPLOYED_RELAY" ]; then
+  log "WARN relay: repo phone_relay.py not found at $REPO_RELAY (drift check skipped)"
+else
+  log "WARN relay: deployed phone_relay.py not found at $DEPLOYED_RELAY (tunnel agent not installed); repo copy: $REPO_RELAY"
 fi
 
 log "phone-doctor done: unfixed_failures=$failures"

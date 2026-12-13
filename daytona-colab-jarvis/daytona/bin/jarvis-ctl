@@ -9,6 +9,7 @@ import ast
 import calendar
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -217,7 +218,7 @@ def load_config():
                 fvalue = float(default)
                 cfg["min_disk_free_gb"] = fvalue
             else:
-                if fvalue < 0 or fvalue > 100:
+                if not math.isfinite(fvalue) or fvalue < 0 or fvalue > 100:
                     errors.append("min_disk_free_gb: out of range [0,100] %r; using default %r" % (value, default))
                     cfg["min_disk_free_gb"] = float(default)
                 else:

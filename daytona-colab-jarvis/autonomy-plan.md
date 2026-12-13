@@ -517,6 +517,31 @@ for lessons unchanged; prune is operator-invoked, dry-run by default.
   binaries in PATH — full build+PG setup required; was killed at user
   request 2026-12-13, not rebuilt).
 
+---
+
+## Round 8 — hardening + async dispatch wave (2026-12-13, user-directed "do R8")
+
+Evidence: EGM R3 verification (R7 wave) passed with 4 minor defects, all
+fixed/deployed; remaining gaps were the NAT64 shim's zero test coverage,
+non-finite values elsewhere in config parsing, synchronous-only dispatch
+(blocking agents), unverifiable backups, and no unattended end-to-end proof.
+
+- [x] NAT64 shim tests (`tests/test_autonomy_round8.py`, websocket stubbed)
+  + octet-range validation in `_nat64_getaddrinfo` (999.x no longer
+  synthesizes garbage).
+- [x] Finite sweep: ctl `min_disk_free_gb` NaN/Inf rejected in load_config;
+  cloud `parse_colab_balance` handles exponent/negative, overflow -> None.
+- [x] `jarvis-cloud dispatch --detach` (background child, quota guard first,
+  returns {job_id,pid,log_path}) + `jarvis-cloud wait <job-id>` polling.
+- [x] `jarvis-cloud verify-backup [latest|ARCHIVE]`: manifest + SHA256 +
+  member secret scan, exit 0 iff ok (shared `_backup_member_secrets`).
+- [x] Hourly soak: `jobs/soak.py` (checkpoint+artifact marker) driven by
+  `phone/jarvis-soak.sh` (self-throttled hourly, flock singleton); intended
+  for the 5m guard automation tick (automation wiring is lead/owner-side).
+- [x] phone-doctor relay drift check (deployed vs repo sha256, WARN-only).
+- [x] Global: shared-context §9 + unified `jarvis-cloud` skill synced to all
+  agents (see ~/.config/antigem/AGENT_TOOLS_CONTEXT.md). Tests 185/185.
+
 ### A6 contract (jarvis-ctl ONLY)
 1. Pure `select_prunable_jobs(jobs, now_epoch, max_age_sec) -> list`: terminal statuses
    {completed, failed, cancelled} only; age epoch from finished_epoch else

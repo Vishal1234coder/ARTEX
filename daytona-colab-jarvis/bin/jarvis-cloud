@@ -1618,13 +1618,14 @@ def parse_colab_balance(usage_text):
     """Parse remaining Colab balance (CU) from `colab usage` text; None if absent."""
     if not isinstance(usage_text, str):
         return None
-    m = re.search(r"balance[:\s]*([0-9]+(?:\.[0-9]+)?)", usage_text, re.IGNORECASE)
+    m = re.search(r"balance[:\s]*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", usage_text, re.IGNORECASE)
     if not m:
         return None
     try:
-        return float(m.group(1))
+        value = float(m.group(1))
     except Exception:
         return None
+    return value if math.isfinite(value) else None
 
 
 def check_quota_guard():
@@ -1656,6 +1657,91 @@ def check_quota_guard():
     return None
 
 
+def _valid_detach_job_id(job_id):
+    return (isinstance(job_id, str) and bool(job_id) and ".." not in job_id
+            and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", job_id) is not None)
+
+
+def _detach_dispatch(args, src):
+    """Spawn a detached child dispatch (same CLI, no --detach); print its coords."""
+    job_id = getattr(args, "job_id", None) or f"job-{int(time.time() * 1000)}"
+    if not _valid_detach_job_id(job_id):
+        raise SystemExit(f"invalid job id: {job_id!r}")
+    log_dir = Path.home() / "jarvis-phone" / "detach"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{job_id}.log"
+    child_args = [sys.executable or "python3", os.path.realpath(__file__), "dispatch", str(src),
+                  "--workload", str(getattr(args, "workload", "auto") or "auto"),
+                  "--job-id", job_id]
+    if getattr(args, "resume", False):
+        child_args.append("--resume")
+    if getattr(args, "simulate_drop", False):
+        child_args.append("--simulate-drop")
+    if getattr(args, "no_relay", False):
+        child_args.append("--no-relay")
+    with open(log_path, "ab") as log_fh:
+        proc = subprocess.Popen(child_args, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                stderr=subprocess.STDOUT, start_new_session=True,
+                                env=dict(os.environ))
+    print(json.dumps({"ok": True, "detached": True, "job_id": job_id, "pid": proc.pid,
+                      "log_path": str(log_path), "wait": f"jarvis-cloud wait {job_id}"}, indent=2))
+    sys.exit(0)
+
+
+_WAIT_TERMINAL_STATUSES = ("completed", "failed", "cancelled", "auth_required")
+
+
+def cmd_wait(args):
+    """Poll a Daytona job record until terminal status or timeout."""
+    job_id = str(getattr(args, "job_id", "") or "")
+    if not _valid_detach_job_id(job_id):
+        print(json.dumps({"job_id": job_id, "status": None, "timed_out": False, "polls": 0,
+                          "elapsed_sec": 0, "error": f"invalid job id: {job_id!r}", "job": {}}, indent=2))
+        sys.exit(1)
+    try:
+        timeout_sec = int(getattr(args, "timeout", 3600))
+    except Exception:
+        timeout_sec = 3600
+    if timeout_sec < 0:
+        timeout_sec = 0
+    try:
+        interval_sec = int(getattr(args, "interval", 5))
+    except Exception:
+        interval_sec = 5
+    interval_sec = max(1, min(60, interval_sec))
+    s, proxy, _ = find_or_create_daytona(create_if_missing=False)
+    cmd = "PATH=$HOME/.local/bin:$PATH " + shlex.join(["jarvis-ctl", "jobs", "show", job_id, "--json"])
+    polls = 0
+    last_job = {}
+    start = time.monotonic()
+    while True:
+        polls += 1
+        job = {}
+        try:
+            r = exec_daytona(proxy, s["id"], cmd, timeout=60)
+            if isinstance(r, dict) and r.get("exitCode") == 0:
+                parsed = json.loads(r.get("result") or "{}")
+                if isinstance(parsed, dict):
+                    job = parsed.get("job") if isinstance(parsed.get("job"), dict) else parsed
+        except SystemExit:
+            job = {}
+        except Exception:
+            job = {}
+        if isinstance(job, dict) and job:
+            last_job = job
+        status = last_job.get("status") if isinstance(last_job, dict) else None
+        elapsed = int(time.monotonic() - start)
+        if status in _WAIT_TERMINAL_STATUSES:
+            print(json.dumps({"job_id": job_id, "status": status, "timed_out": False,
+                              "polls": polls, "elapsed_sec": elapsed, "job": last_job}, indent=2))
+            sys.exit(0 if status == "completed" else 1)
+        if time.monotonic() - start >= timeout_sec:
+            print(json.dumps({"job_id": job_id, "status": status, "timed_out": True,
+                              "polls": polls, "elapsed_sec": elapsed, "job": last_job}, indent=2))
+            sys.exit(1)
+        time.sleep(interval_sec)
+
+
 def cmd_dispatch(args):
     src = Path(args.script).resolve()
     if not src.is_file():
@@ -1664,6 +1750,9 @@ def cmd_dispatch(args):
     if _quota_refusal:
         print(json.dumps({"ok": False, "error": _quota_refusal, "mode": "quota-guard"}, indent=2))
         sys.exit(1)
+    if getattr(args, "detach", False):
+        _detach_dispatch(args, src)
+        return
     s, proxy, _ = find_or_create_daytona(create_if_missing=False)
     remote = f"/home/daytona/jarvis/jobs/{src.name}"
     exec_daytona(proxy, s["id"], "mkdir -p /home/daytona/jarvis/jobs", timeout=20)
@@ -1735,6 +1824,81 @@ def cmd_dispatch(args):
     _do_relay(parsed, result_text, exit_code)
 
 
+_BACKUP_SECRET_BASENAMES = {"keyring.enc", ".keyring.key", "token", "access_token",
+                            "opencode.json", "application_default_credentials.json"}
+
+
+def _backup_member_secrets(members):
+    """True if any tar member basename matches the credential-file scan."""
+    def _base(m):
+        return str(m).rsplit("/", 1)[-1]
+    return any((_base(m) in _BACKUP_SECRET_BASENAMES) or _base(m).endswith(".key")
+               or "secret" in _base(m).lower() for m in (members or []))
+
+
+def verify_backup_archive(archive_path):
+    """Non-destructively verify a backup archive: existence, manifest, SHA256, member scan."""
+    archive = Path(archive_path)
+    result = {"archive": str(archive), "ok": False, "sha256_expected": None,
+              "sha256_actual": None, "manifest_ok": False, "members": 0,
+              "secrets_included": False, "errors": []}
+    if not archive.is_file():
+        result["errors"].append(f"archive not found: {archive}")
+        return result
+    try:
+        result["sha256_actual"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    except Exception as e:
+        result["errors"].append(f"cannot read archive: {e}")
+        return result
+    _mname = archive.name[:-7] + ".manifest.json" if archive.name.endswith(".tar.gz") else archive.name + ".manifest.json"
+    _mpath = archive.parent / _mname
+    if not _mpath.is_file():
+        result["errors"].append(f"manifest missing: {_mpath}")
+    else:
+        try:
+            _manifest = json.loads(_mpath.read_text(encoding="utf-8"))
+            if not isinstance(_manifest, dict):
+                raise ValueError("manifest is not a JSON object")
+            result["manifest_ok"] = True
+            result["sha256_expected"] = _manifest.get("sha256")
+            if not result["sha256_expected"]:
+                result["errors"].append(f"manifest {_mpath} has no sha256")
+            elif result["sha256_expected"] != result["sha256_actual"]:
+                result["errors"].append(
+                    "sha256 mismatch (expected %s, got %s)" % (result["sha256_expected"], result["sha256_actual"]))
+        except Exception as e:
+            result["errors"].append(f"manifest unreadable: {e}")
+    try:
+        with tarfile.open(archive, "r:gz") as _tf:
+            _members = _tf.getnames()
+        result["members"] = len(_members)
+        result["secrets_included"] = bool(_backup_member_secrets(_members))
+        if result["secrets_included"]:
+            result["errors"].append("secret-bearing member names found")
+    except Exception as e:
+        result["errors"].append(f"unreadable archive: {e}")
+    result["ok"] = not result["errors"]
+    return result
+
+
+def cmd_verify_backup(args):
+    target = getattr(args, "archive", None) or "latest"
+    if target == "latest":
+        latest_ptr = BACKUPS_DIR / "LATEST"
+        if not latest_ptr.is_file():
+            print(json.dumps({"archive": None, "ok": False, "sha256_expected": None,
+                              "sha256_actual": None, "manifest_ok": False, "members": 0,
+                              "secrets_included": False,
+                              "errors": ["No LATEST backup found; run `jarvis-cloud backup` first."]}, indent=2))
+            sys.exit(1)
+        archive = BACKUPS_DIR / latest_ptr.read_text().strip()
+    else:
+        archive = Path(target)
+    result = verify_backup_archive(archive)
+    print(json.dumps(result, indent=2))
+    sys.exit(0 if result["ok"] else 1)
+
+
 def cmd_backup(args):
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
     tag = args.tag or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
@@ -1775,17 +1939,12 @@ def cmd_backup(args):
 
         # Credential-file scan by basename (precise patterns only: a plain
         # substring scan false-positives on e.g. colab_file_keyring.py source).
-        _secret_basenames = {"keyring.enc", ".keyring.key", "token", "access_token",
-                             "opencode.json", "application_default_credentials.json"}
         try:
             with tarfile.open(out_tar, "r:gz") as _scan_tf:
                 _members = _scan_tf.getnames()
         except Exception:
             _members = []
-        _secrets_included = any(
-            (m.rsplit("/", 1)[-1] in _secret_basenames) or m.rsplit("/", 1)[-1].endswith(".key")
-            or "secret" in m.rsplit("/", 1)[-1].lower()
-            for m in _members)
+        _secrets_included = _backup_member_secrets(_members)
         sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
         manifest = {
             "tag": tag,
@@ -1942,6 +2101,13 @@ def main():
     sp_disp.add_argument("--resume", action="store_true")
     sp_disp.add_argument("--simulate-drop", action="store_true")
     sp_disp.add_argument("--no-relay", action="store_true", help="do not fall back to phone relay when direct Daytona->Colab dispatch fails on egress")
+    sp_disp.add_argument("--detach", action="store_true", help="launch dispatch in a detached child process and return immediately with job_id/pid/log_path; poll with `jarvis-cloud wait <job-id>`")
+
+    sp_wait = sub.add_parser("wait", help="poll a job until terminal status (for --detach dispatches)")
+    sp_wait.add_argument("job_id", help="job id to wait for")
+    sp_wait.add_argument("--timeout", type=int, default=3600, help="give up after N seconds (default 3600)")
+    sp_wait.add_argument("--interval", type=int, default=5, help="poll interval seconds (default 5)")
+    sp_wait.add_argument("--json", action="store_true", help="accepted, no-op (output is always JSON)")
 
     sp_hl = sub.add_parser("health")
     sp_hl.add_argument("--live", action="store_true")
@@ -2031,6 +2197,9 @@ def main():
     sp_bk = sub.add_parser("backup")
     sp_bk.add_argument("tag", nargs="?", default=None)
 
+    sp_vbk = sub.add_parser("verify-backup", help="non-destructively verify a backup archive (manifest + sha256 + member scan)")
+    sp_vbk.add_argument("archive", nargs="?", default="latest", help="archive path or 'latest' (default)")
+
     sp_rs = sub.add_parser("restore")
     sp_rs.add_argument("backup", nargs="?", default="latest")
     sp_rs.add_argument("--force-restore", action="store_true", help="bypass fail-closed manifest verification for backups under the backups dir")
@@ -2049,6 +2218,8 @@ def main():
         cmd_simple_ctl(_stop_args, timeout=60)
     elif args.cmd == "dispatch":
         cmd_dispatch(args)
+    elif args.cmd == "wait":
+        cmd_wait(args)
     elif args.cmd == "health":
         cmd_simple_ctl(["health", *(["--live"] if args.live else [])], timeout=120)
     elif args.cmd == "keepalive":
@@ -2143,6 +2314,8 @@ def main():
         cmd_exec(args)
     elif args.cmd == "backup":
         cmd_backup(args)
+    elif args.cmd == "verify-backup":
+        cmd_verify_backup(args)
     elif args.cmd == "restore":
         cmd_restore(args)
 

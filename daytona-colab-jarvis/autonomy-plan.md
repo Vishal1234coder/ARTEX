@@ -543,6 +543,14 @@ non-finite values elsewhere in config parsing, synchronous-only dispatch
   agents (see ~/.config/antigem/AGENT_TOOLS_CONTEXT.md). Plus live-soak
   findings fixed same day (120s session-lost grace + wait failed-confirm).
   Tests 188/188.
+- [x] Deployed 2026-12-13 (commits 8cf2c63 + ecc8393): backup
+  pre-r8-20261213 -> restore -> watchdog restart -> backup
+  pre-r8fix-20261213 -> restore (grace fix) -> watchdog restart (pid 11297
+  at restart; tunnel relay agent also restarted with octet-validated shim,
+  phone-doctor relay PASS) -> live soak #1 exposed the grace race, soak #2
+  via dispatch --detach + wait completed rc0 with checkpoint+artifact
+  harvested and fetched to phone -> backup post-r8-20261213 (LATEST,
+  verify-backup ok). doctor ok / healthz ready=true throughout.
 
 ### A6 contract (jarvis-ctl ONLY)
 1. Pure `select_prunable_jobs(jobs, now_epoch, max_age_sec) -> list`: terminal statuses
